@@ -18,8 +18,9 @@ current drops to zero within a minute. The EC keeps the value across
 adapter removal, suspend, reboot and power-off.
 
 Expose this as the charge_behaviour property of the battery: "auto"
-writes 100, "inhibit-charge" writes 0. Pick the register the way the
-Windows firmware does; only register 0x00 has been tested.
+writes 100, "inhibit-charge" writes 0. Only offer it on EC firmware 10
+and later: register 0x0d of older EC firmware is known only from the
+firmware's ACPI code and could not be tested.
 
 Also report POWER_SUPPLY_STATUS_NOT_CHARGING instead of DISCHARGING when
 the adapter is online and the EC is not charging, as happens with
@@ -38,41 +39,33 @@ as described above.
 
 Signed-off-by: Jerome Berclaz <jerome.berclaz@proton.me>
 ---
- drivers/power/supply/surface-rt-ec.c | 96 +++++++++++++++++++++++++++-
- 1 file changed, 94 insertions(+), 2 deletions(-)
+ drivers/power/supply/surface-rt-ec.c | 110 ++++++++++++++++++++++++++-
+ 1 file changed, 106 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/power/supply/surface-rt-ec.c b/drivers/power/supply/surface-rt-ec.c
-index b175bc63c504..164f475f97f8 100644
+index b175bc63c504..8e75184cb0b7 100644
 --- a/drivers/power/supply/surface-rt-ec.c
 +++ b/drivers/power/supply/surface-rt-ec.c
-@@ -11,7 +11,10 @@
+@@ -11,7 +11,9 @@
  #include <linux/types.h>
  
  /* Register Addresses (B=byte; W=word; S=string) */
 +#define REGB_CHARGE_LIMIT		0x00
  #define REGB_STATUS			0x02
 +#define REGB_FW_MAJOR			0x04
-+#define REGB_CHARGE_LIMIT_OLD		0x0d
  #define REGW_VOLTAGE_NOW		0x20
  #define REGW_CURRENT_NOW		0x24
  #define REGW_CAPACITY			0x28
-@@ -37,6 +40,7 @@ struct srt_ec_device {
- 
- 	unsigned int technology;
- 	unsigned int capacity;
-+	u8 charge_limit_reg;
- 
- 	const char *serial;
- 	char manufacturer[13];
-@@ -45,6 +49,7 @@ struct srt_ec_device {
- 
- static const enum power_supply_property srt_bat_power_supply_props[] = {
- 	POWER_SUPPLY_PROP_CAPACITY,
+@@ -59,6 +61,8 @@ static const enum power_supply_property srt_bat_power_supply_props[] = {
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	/* Must stay last: only registered with a known charge limit register */
 +	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
- 	POWER_SUPPLY_PROP_CHARGE_NOW,
- 	POWER_SUPPLY_PROP_CHARGE_FULL,
- 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
-@@ -126,6 +131,64 @@ static int srt_bat_get_value(struct i2c_client *client, int reg, int *val)
+ };
+ 
+ static const enum power_supply_property srt_psy_power_supply_props[] = {
+@@ -126,6 +130,64 @@ static int srt_bat_get_value(struct i2c_client *client, int reg, int *val)
  	return 0;
  }
  
@@ -117,7 +110,7 @@ index b175bc63c504..164f475f97f8 100644
 +		}
 +
 +		ret = i2c_smbus_write_byte_data(srt->client,
-+						srt->charge_limit_reg, limit);
++						REGB_CHARGE_LIMIT, limit);
 +		if (ret < 0)
 +			return ret;
 +
@@ -137,7 +130,7 @@ index b175bc63c504..164f475f97f8 100644
  static int srt_bat_power_supply_get_property(struct power_supply *psy,
  					     enum power_supply_property psp,
  					     union power_supply_propval *val)
-@@ -170,10 +233,24 @@ static int srt_bat_power_supply_get_property(struct power_supply *psy,
+@@ -170,10 +232,24 @@ static int srt_bat_power_supply_get_property(struct power_supply *psy,
  		ret = srt_bat_get_value(client, REGB_ONLINE, &val->intval);
  		break;
  	case POWER_SUPPLY_PROP_STATUS:
@@ -153,7 +146,7 @@ index b175bc63c504..164f475f97f8 100644
 +		}
 +		break;
 +	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
-+		ret = i2c_smbus_read_byte_data(client, srt->charge_limit_reg);
++		ret = i2c_smbus_read_byte_data(client, REGB_CHARGE_LIMIT);
 +		if (ret < 0)
 +			break;
 +
@@ -164,7 +157,22 @@ index b175bc63c504..164f475f97f8 100644
  		break;
  	case POWER_SUPPLY_PROP_TECHNOLOGY:
  		val->intval = srt->technology;
-@@ -246,7 +323,11 @@ static const struct power_supply_desc srt_bat_power_supply_desc = {
+@@ -241,12 +317,26 @@ static irqreturn_t srt_psy_detect_irq(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++/* EC firmware before 10: no charge_behaviour (the last property) */
++static const struct power_supply_desc srt_bat_power_supply_desc_old_fw = {
++	.name = "surface-rt-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = srt_bat_power_supply_props,
++	.num_properties = ARRAY_SIZE(srt_bat_power_supply_props) - 1,
++	.get_property = srt_bat_power_supply_get_property,
++	.external_power_changed = power_supply_changed,
++};
++
+ static const struct power_supply_desc srt_bat_power_supply_desc = {
+ 	.name = "surface-rt-battery",
  	.type = POWER_SUPPLY_TYPE_BATTERY,
  	.properties = srt_bat_power_supply_props,
  	.num_properties = ARRAY_SIZE(srt_bat_power_supply_props),
@@ -176,21 +184,39 @@ index b175bc63c504..164f475f97f8 100644
  	.external_power_changed = power_supply_changed,
  };
  
-@@ -314,6 +395,17 @@ static int srt_ec_probe(struct i2c_client *client)
+@@ -262,6 +352,7 @@ static char *battery_supplied_to[] = { "surface-rt-battery" };
+ 
+ static int srt_ec_probe(struct i2c_client *client)
+ {
++	const struct power_supply_desc *bat_desc;
+ 	struct power_supply_config bat_cfg = {};
+ 	struct power_supply_config psy_cfg = {};
+ 	struct device *dev = &client->dev;
+@@ -314,11 +405,22 @@ static int srt_ec_probe(struct i2c_client *client)
  	else
  		srt->technology = POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
  
 +	/*
-+	 * Like the Windows firmware, use the charge limit register of EC
-+	 * firmware 10 and later, and the older one before.
++	 * The Windows firmware uses register 0x00 as the charge limit on EC
++	 * firmware 10 and later. Older EC firmware uses another register,
++	 * which is untested, so don't offer charge control there.
 +	 */
 +	ret = i2c_smbus_read_byte_data(client, REGB_FW_MAJOR);
 +	if (ret < 0)
 +		return ret;
 +
-+	srt->charge_limit_reg = ret >= 0x0a ? REGB_CHARGE_LIMIT :
-+					      REGB_CHARGE_LIMIT_OLD;
++	bat_desc = ret >= 0x0a ? &srt_bat_power_supply_desc :
++				 &srt_bat_power_supply_desc_old_fw;
 +
  	bat_cfg.drv_data = srt;
  	bat_cfg.fwnode = dev_fwnode(dev);
  
+-	srt->bat = devm_power_supply_register(dev, &srt_bat_power_supply_desc,
+-					      &bat_cfg);
++	srt->bat = devm_power_supply_register(dev, bat_desc, &bat_cfg);
+ 	if (IS_ERR(srt->bat))
+ 		return dev_err_probe(dev, PTR_ERR(srt->bat),
+ 				     "failed to register battery power supply\n");
+-- 
+2.53.0
+
