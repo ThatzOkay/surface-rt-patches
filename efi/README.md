@@ -10,9 +10,9 @@ Foundations) and the firmware's CPU-idle protocol matter here.
 > `surface-rt-idle` module parameters. They have frozen the machine: with C7 on, a run froze after
 > 8-52 minutes; later runs with screen tracing and the console on VT2 lasted 4 to 8.6 hours without a
 > freeze, and it is **not known** whether that configuration prevents the freeze or only hides it.
-> CC6 has been entered in the earlier cluster trials (build #62) but not in the C7 runs of
+> CC6 has been entered in the earlier cluster trials (build #62 and srt66/67) but not in the C7 runs of
 > `0034`/`0035`. Leave idle off unless you are debugging it. Everything else in this folder
-> (`0001`-`0005`) does not depend on idle; `0030` is a devicetree change made for the idle work and applies on top of `0006`.
+> (`0001`, `0002`, `0005`) does not depend on idle; `0030` is a devicetree change made for the idle work and applies on top of `0006`.
 
 Nothing here is a complete, supported boot setup: a working ARM EFI loader chain and a root
 filesystem are still needed, and the Windows boot files and firmware are not touched.
@@ -48,11 +48,26 @@ so the patches, not this copy, are what to apply.
 
 ## What was seen with idle on
 
-Build #62 (`0001`-`0030`) booted with automatic C7 and full-cluster CC6 without screen tracing, using
-the no-TWD DTB and the opt-in poke retry (`srt_poke_retry`). Four concurrent 1,500-round dirty-memory
-checks plus USB/Wi-Fi traffic passed with `ondemand` active and SSH responsive. Longer-term stability
-and the original cause of the missing cross-call completion are unproven. Earlier cluster builds hung
-on wake or stalled RCU after many returns; those are what `0013`-`0029` were added to locate.
+Each step below is one tested kernel build; nothing here is a fix that is known to hold.
+
+- **Build #62** (`0001`-`0030`, opt-in poke retry `srt_poke_retry`, no-TWD DTB): booted with automatic
+  C7 and full-cluster CC6 without screen tracing. Four concurrent 1,500-round dirty-memory checks plus
+  USB/Wi-Fi traffic passed with `ondemand` active and SSH responsive.
+- **CC6 slowdown** (srt66, `0032` counters): after 27 minutes ping averaged 276-331 ms with 13-64% loss.
+  With CC6 disabled for 22 s it dropped to 0% loss and 72 ms. Every poke that needed a retry found its
+  target's call queue already non-empty (about 1900 of 1900, none of about 15000 pokes to an empty
+  queue); the reading is that the GIC loses a pending SGI at power-off.
+- **srt67** (`0033`, re-raise the lost IPI): the slowdown went away (49 min, 0 retries, ping 0% loss at
+  about 60 ms). It did not stop the freezes: srt67 stopped completely (ping, SSH, logger) after 28 and 49
+  minutes idle with the screen off, and with C7 on a run froze after 8-52 minutes. A long `s2idle` waking
+  from cluster-off is the unproven suspect.
+- **srt68** (`0034`, IRQ/FIQ wake for C7): froze once after 52 minutes, then ran 8.6 h, 4.5 h and 4 h+
+  without a freeze, with `screen_trace`, deferred mode and the console on VT2. In the 8.6 h run each of
+  CPU1-3 entered C7 about 1.5 million times and CC6 was never entered. Whether this configuration prevents
+  the freeze or only hides it is not known. `0035` (srt69) adds counters to show which core stops first.
+
+Not yet shown: CC6 and C7 together stable for hours, and the cause of the freezes. The runs above are one
+device, 2026-11 to 2026-12.
 
 ## Not in this folder
 
