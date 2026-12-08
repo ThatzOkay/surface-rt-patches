@@ -26,6 +26,7 @@ Measured on one device, 2026-10-29 to 2026-11-05.
 | H.264 decode, 2D engine | work for a subset, from userspace |
 | Microphone (on-board digital) | works with `arecord` (patches 0023, 0024 and 0030). The clock is on the codec's GPIO2 and Tegra GPIO S3 powers the microphones. Without an ALSA UCM2 profile PipeWire shows it as "unplugged"; with the profile in [`tools/audio/ucm2/`](tools/audio/ucm2/README.md) it is listed as "Built-in Microphone" and `parecord` records live samples |
 | HDMI output | works at 1920x1080@60 once GPIO PDD4 is driven high (confirmed at runtime with a userspace register write, with hotplug); patch 0029 does this from the devicetree and has not been booted yet |
+| Battery charge limit | works with patch 0037 and [`tools/charge-limit/`](tools/charge-limit/README.md): the EC stops charging on request while the adapter powers the tablet (75–80 % or hold); verified on the U-Boot boot path (7.3.1) |
 | Light, motion and temperature sensors | enumerate over I2C/IIO; cover response untested |
 
 ## Building Grate Mesa natively on Alpine / postmarketOS (armv7)
@@ -65,6 +66,7 @@ Apply in numeric order with `patch -p1` to the kernel tree above.
 | `0039-mmc-sdhci-tegra30-clock-card-during-uhs-check.patch` | Forces the Tegra30 card clock during the UHS DAT0 check after the 1.8 V switch (the reset clears the clock override). Tegra30 only. Adapted from Moudoux/surface-rt-arch `212105a`; compiled, cold-boot UHS, eMMC and SDIO regressions untested. | |
 | `0032-regulator-tps65910-keep-external-control-of-always-on-rails-at-shutdown.patch` | Shutdown/reboot hang (black screen, needs a long press): `tps65910_shutdown()` released the EN1 control of the always-on CPU rail `vddctrl`, whose sleep voltage is 0 V, so the CPU lost power before the PMIC got DEV_OFF/restart. Keeps external control on always-on rails. Traced with netconsole + `initcall_debug`. Verified on the UEFI boot path (7.3.1): poweroff and reboot complete. |
 | `0033-drm-grate-arm-connector-hotplug-detection-once-the-connectors-exist.patch` | HDMI hotplug: `drm_kms_helper_poll_init()` runs before the connectors exist, so the HPD callback of the `display-connector` bridge was never set and the connector status did not follow the cable (it only updated after `echo detect > .../status`). Re-arms polling just before `drm_dev_register()`. Verified on the UEFI boot path: the status follows plug and unplug. |
+| `0037-power-supply-surface-rt-ec-add-charge_behaviour.patch` | Charge limit: exposes the EC's charge-inhibit switch (the register the Windows firmware's "Battery Thermal Limit" `_DSM` writes) as the battery's `charge_behaviour` (`auto` / `inhibit-charge`), and reports "Not charging" instead of "Discharging" while the adapter is online and the EC does not charge. Sent to linux-pm. Verified on the U-Boot boot path (7.3.1). |
 
 Sub-series:
 
