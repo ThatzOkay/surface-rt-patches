@@ -12,7 +12,7 @@ Foundations) and the firmware's CPU-idle protocol matter here.
 > freeze, and it is **not known** whether that configuration prevents the freeze or only hides it.
 > CC6 has been entered in the earlier cluster trials (build #62) but not in the C7 runs of
 > `0031`/`0032`. Leave idle off unless you are debugging it. Everything else in this folder
-> (`0001`-`0005`, `0033`, `0034`) does not depend on idle; `0030` is a devicetree change made for the idle work and applies on top of `0006`.
+> (`0001`-`0005`) does not depend on idle; `0030` is a devicetree change made for the idle work and applies on top of `0006`.
 
 Nothing here is a complete, supported boot setup: a working ARM EFI loader chain and a root
 filesystem are still needed, and the Windows boot files and firmware are not touched.
@@ -22,7 +22,7 @@ filesystem are still needed, and the Windows boot files and firmware are not tou
 Kernel target: [libre-tegra/linux](https://codeberg.org/libre-tegra/linux) `v7.0.1-stable`
 (`bfffc6d6656e87f3de3aa4c09d852849081ef088`). Apply the kernel patches in `../patches/` first, then
 the ones in `patches/` here in numeric order, with `patch -p1`. The numbering is local to this EFI
-series. `0031` and `0032` apply on top of `0030` (checked with `patch --fuzz=0`); `0033` and `0034` are independent of the idle work. They are numbered here, not in the root series, because the root numbers are taken by open pull requests.
+series. `0031` and `0032` apply on top of `0030` (checked with `patch --fuzz=0`). Two more fixes that the EFI boot needs but that are not EFI-specific, the grate job-count fix and the sdhci UHS fix, are in the root series as `../patches/0038` and `0039`.
 
 `tegra30-microsoft-surface-rt-efi.dts` is the resulting EFI devicetree (after `0001`, `0006` and
 `0030`), kept here for reading; it `#include`s `tegra30-microsoft-surface-rt.dts` from the repo root,
@@ -41,8 +41,6 @@ so the patches, not this copy, are what to apply.
 | `0030` | Devicetree: disable the unused Cortex-A9 TWD timer, which removes a synchronous DVFS notifier cross-call during cluster idle. | experimental |
 | `0031` | C7: let IRQ/FIQ wake a power-gated core (as upstream `tegra30_enter_sleep` does). Hypothesis for the C7 freeze, not verified. | **experimental** |
 | `0032` | C7 diagnostics: per-core SMC entry/return counts and a CPU0 heartbeat on screen and as root-only module parameters. | **experimental**, diagnostic |
-| `0033` | drm/grate: make the v1 job completion count atomic (two free workers could lose an increment and stall later waits). Adapted from Moudoux/surface-rt-arch `212105a`. | compiled; hardware stress test pending |
-| `0034` | sdhci-tegra: force the Tegra30 card clock during the UHS DAT0 check after the 1.8 V switch. Tegra30 only. Adapted from Moudoux/surface-rt-arch `212105a`. | compiled; cold-boot UHS, eMMC and SDIO regressions untested |
 
 ## Example `startup.nsh`
 
