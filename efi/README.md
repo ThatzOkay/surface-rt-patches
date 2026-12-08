@@ -44,6 +44,10 @@ so the patches, not this copy, are what to apply.
 | `0033` | drm/grate: make the v1 job completion count atomic (two free workers could lose an increment and stall later waits). Adapted from Moudoux/surface-rt-arch `212105a`. | compiled; hardware stress test pending |
 | `0034` | sdhci-tegra: force the Tegra30 card clock during the UHS DAT0 check after the 1.8 V switch. Tegra30 only. Adapted from Moudoux/surface-rt-arch `212105a`. | compiled; cold-boot UHS, eMMC and SDIO regressions untested |
 
+## Example `startup.nsh`
+
+[`examples/startup.nsh`](examples/startup.nsh) is a script for the ARM EFI Shell on the USB stick: it waits for a key (Q gives the shell, any other key boots), saves the EFI memory map and starts the kernel as an EFI application with the EFI devicetree, an optional initramfs and `cpuidle.off=1`. Fill in the root PARTUUID and check that `fs0:` is the stick (`map -r`). Keep `cpuidle.off=1` unless you are testing the experimental CC6/C7 idle. The file uses CRLF line endings, as the EDK2 shell expects.
+
 ## What was seen with idle on
 
 Build #62 (`0001`-`0030`) booted with automatic C7 and full-cluster CC6 without screen tracing, using
