@@ -16,7 +16,9 @@ Measured on one device, 2026-10-29 to 2026-11-05.
 | Area | State |
 |---|---|
 | Display, backlight, touchscreen, USB Ethernet | work |
-| Shutdown / reboot | works with patch 0032 (verified on the UEFI boot path; APX/U-Boot not yet tested) |
+| Shutdown / reboot | works with patch 0032 (verified on the UEFI and APX/U-Boot boot paths) |
+| Suspend (deep, LP1) | works on the APX/U-Boot boot path with patches 0034-0036: about 33 mA in suspend (LP2: about 63 mA), resume in about 0.3 s; wakes on the RTC alarm, the power button and the Windows button. Under UEFI only `s2idle` is offered |
+| CPU hotplug, CPU idle (C7, CC6) | work on the APX/U-Boot boot path with patch 0034 (no `cpuidle.off=1` needed). The EFI devicetree disables cpuidle |
 | Cover keyboard | works with patch 0002 |
 | Audio (speakers) | works with patch 0001 |
 | Wi-Fi (Marvell 88W8797) | works with NetworkManager after patch 0025 |
@@ -65,6 +67,9 @@ Apply in numeric order with `patch -p1` to the kernel tree above.
 | `0039-mmc-sdhci-tegra30-clock-card-during-uhs-check.patch` | Forces the Tegra30 card clock during the UHS DAT0 check after the 1.8 V switch (the reset clears the clock override). Tegra30 only. Adapted from Moudoux/surface-rt-arch `212105a`; compiled, cold-boot UHS, eMMC and SDIO regressions untested. | |
 | `0032-regulator-tps65910-keep-external-control-of-always-on-rails-at-shutdown.patch` | Shutdown/reboot hang (black screen, needs a long press): `tps65910_shutdown()` released the EN1 control of the always-on CPU rail `vddctrl`, whose sleep voltage is 0 V, so the CPU lost power before the PMIC got DEV_OFF/restart. Keeps external control on always-on rails. Traced with netconsole + `initcall_debug`. Verified on the UEFI boot path (7.3.1): poweroff and reboot complete. |
 | `0033-drm-grate-arm-connector-hotplug-detection-once-the-connectors-exist.patch` | HDMI hotplug: `drm_kms_helper_poll_init()` runs before the connectors exist, so the HPD callback of the `display-connector` bridge was never set and the connector status did not follow the cable (it only updated after `echo detect > .../status`). Re-arms polling just before `drm_dev_register()`. Verified on the UEFI boot path: the status follows plug and unplug. |
+| `0034-ARM-tegra-add-CFI-type-hashes-to-indirectly-called-sleep-functions.patch` | CPU hotplug, cpuidle and suspend hang (U-Boot path, clang build with `CONFIG_CFI`): `tegra{20,30}_hotplug_shutdown()` and `tegra{20,30}_sleep_core_finish()` are assembly functions called through C function pointers but declared with `ENTRY()`, so they have no kCFI type hash and every indirect call traps (`udf #0x83e1`), which looks like a silent hang with the console suspended or on a dying CPU. Declares them with `SYM_TYPED_FUNC_START()`. Found with a die notifier that saved the faulting PC in a PMC scratch register. Verified: 5 rounds of cpu1-3 offline/online, cpuidle CC6, repeated LP1 suspend/resume. |
+| `0035-soc-tegra-pmc-count-the-LP1-CPU-power-good-time-in-CLK_M-cycles.patch` | LP1 never woke up (U-Boot path): the CPU rail (TPS65911 VDDCTRL, EN1 <- CPU_PWR_REQ, 0 V sleep voltage) really goes off in LP1, and on wake-up the interrupt bursts SCLK, and with it the PMC clock, to CLK_M (12 MHz). The kernel converted `nvidia,cpu-pwr-good-time` with 32 kHz, so 2000 us became 66 ticks, a few microseconds: CPU0 was released before the rail was back and never ran (the wake interrupt was pending, the reset handler never reached). Counts the power-good time in CLK_M cycles (24000 ticks). Verified: LP1 resume with the stock devicetree timing. |
+| `0036-ARM-dts-tegra30-surface-rt-use-LP1-for-system-suspend.patch` | Switches the non-EFI devicetree from LP2 (`nvidia,suspend-mode = <2>`) to LP1 (`<1>`): SDRAM self-refresh, CPU rail off, clocks at 32 kHz. About 33 mA in suspend instead of about 63 mA. Needs 0034 and 0035. The full devicetree in this repo has the same change. |
 
 Sub-series:
 
