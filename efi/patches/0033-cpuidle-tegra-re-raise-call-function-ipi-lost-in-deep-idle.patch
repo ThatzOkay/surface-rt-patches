@@ -1,0 +1,82 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] cpuidle: tegra: re-raise a call-function IPI lost in deep idle
+
+Surface RT with coupled idle (CC6) slows down over time (ping loss, 300 ms
+latency) and later hangs or freezes. Counters from patch 0032 show that
+every poke that needed a retry found its target's call_single_queue
+already non-empty (about 1900 of 1900 over 27 minutes), and no poke to an
+empty queue ever needed one (about 15000).
+
+The GIC loses pending SGIs when the CPU or cluster is powered off (the
+tegra_pending_sgi() comment in tegra_cpuidle_coupled_barrier() says so).
+An IPI that arrives after that check and before power-off is dropped, but
+its queue entry survives. generic code sends an IPI only when llist_add()
+finds the queue empty, so the entry, and every later one, waits for an
+unrelated wakeup. Re-raise the call-function IPI on the CPU itself after
+cpu_pm_exit(), when the GIC is back, if its queue is not empty. A spare
+IPI is harmless. Counted in the new read-only
+cpuidle_tegra.srt_exit_kick (per CPU).
+
+The retry in coupled.c (0029/0031) is left in place.
+
+Checked: cpuidle-tegra.o builds with clang (LLVM=1) without warnings.
+Hardware test pending.
+
+---
+--- a/drivers/cpuidle/cpuidle-tegra.c
++++ b/drivers/cpuidle/cpuidle-tegra.c
+@@ -20,6 +20,7 @@
+ #include <linux/cpu_pm.h>
+ #include <linux/delay.h>
+ #include <linux/errno.h>
++#include <linux/moduleparam.h>
+ #include <linux/platform_device.h>
+ #include <linux/types.h>
+ 
+@@ -168,6 +169,38 @@
+ 	return cpu_suspend(0, tegra30_pm_secondary_cpu_suspend);
+ }
+ 
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++extern bool srt_call_single_queue_empty(int cpu);
++
++/* Per CPU: times a call-function IPI had to be re-raised after resume. */
++static unsigned int srt_exit_kick[4];
++module_param_array_named(srt_exit_kick, srt_exit_kick, uint, NULL, 0400);
++MODULE_PARM_DESC(srt_exit_kick, "Call-function IPIs re-raised after a deep idle exit");
++
++/*
++ * The GIC loses pending SGIs when the CPU or the cluster is powered off.
++ * An IPI that arrives after tegra_pending_sgi() was checked is dropped, but
++ * its queue entry survives, and generic code sends no IPI for a queue that
++ * is already non-empty, so the entry (and every later one) would wait for
++ * an unrelated wakeup. Re-raise the IPI on ourselves once the GIC is back.
++ */
++static void tegra_cpuidle_requeue_lost_ipi(void)
++{
++	unsigned int cpu = smp_processor_id();
++
++	if (srt_call_single_queue_empty(cpu))
++		return;
++
++	if (cpu < ARRAY_SIZE(srt_exit_kick))
++		WRITE_ONCE(srt_exit_kick[cpu], READ_ONCE(srt_exit_kick[cpu]) + 1);
++	arch_send_call_function_single_ipi(cpu);
++}
++#else
++static inline void tegra_cpuidle_requeue_lost_ipi(void)
++{
++}
++#endif
++
+ static int tegra_cpuidle_coupled_barrier(struct cpuidle_device *dev)
+ {
+ 	if (tegra_pending_sgi()) {
+@@ -243,6 +276,7 @@
+ 	if (index == TEGRA_CC6)
+ 		tegra_surface_rt_cluster_cpu_stage(cpu, 11);
+ 	cpu_pm_exit();
++	tegra_cpuidle_requeue_lost_ipi();
+ 	tegra_pm_clear_cpu_in_lp2();
+ 	local_fiq_enable();
+ 	if (index == TEGRA_CC6) {

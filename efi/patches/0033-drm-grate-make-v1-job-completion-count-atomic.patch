@@ -1,0 +1,69 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] drm/grate: make v1 job completion count atomic
+
+Each v1 job queues separate free work on the system workqueue. Two
+workers can increment the same context's completed_jobs concurrently,
+losing an increment and preventing later waits from reaching their
+threshold. Use atomic operations for the counter and initialize it
+explicitly when creating the context.
+
+This addresses lost increments, not the broader ordering semantics of
+counting completed jobs. No userspace ABI or timeout policy is changed.
+Validation: cross-build the affected driver and EFI kernel; hardware
+stress testing is still required.
+
+Adapted from Moudoux/surface-rt-arch, commit
+212105a123a7a40f9c0137ebd84664ac948efe3d.
+Original work: Alex <14980525+Moudoux@users.noreply.github.com>
+
+---
+--- a/drivers/gpu/drm/grate/uapi/uapi.h
++++ b/drivers/gpu/drm/grate/uapi/uapi.h
+@@ -10,6 +10,7 @@
+ #ifndef __TEGRA_DRM_UAPI_H
+ #define __TEGRA_DRM_UAPI_H
+ 
++#include <linux/atomic.h>
+ #include <linux/wait.h>
+ 
+ #include "drm.h"
+@@ -18,7 +19,8 @@
+ 	unsigned int host1x_class;
+ 	struct wait_queue_head wq;
+ 	struct kref refcount;
+-	u32 completed_jobs;
++	/* Job free work can run concurrently on multiple CPUs. */
++	atomic_t completed_jobs;
+ 	u32 scheduled_jobs;
+ 	unsigned int id;
+ };
+--- a/drivers/gpu/drm/grate/uapi/uapi.c
++++ b/drivers/gpu/drm/grate/uapi/uapi.c
+@@ -91,7 +91,7 @@
+ 	}
+ 
+ 	ret = wait_event_interruptible_timeout(context->wq,
+-				tegra_uapi_v1_done(context->completed_jobs,
++				tegra_uapi_v1_done(atomic_read(&context->completed_jobs),
+ 						   args->thresh),
+ 				msecs_to_jiffies(args->timeout));
+ 
+@@ -134,6 +134,7 @@
+ 
+ 	kref_init(&context->refcount);
+ 	init_waitqueue_head(&context->wq);
++	atomic_set(&context->completed_jobs, 0);
+ 	context->host1x_class = args->client;
+ 
+ 	idr_preload(GFP_KERNEL);
+--- a/drivers/gpu/drm/grate/uapi/job_v1.c
++++ b/drivers/gpu/drm/grate/uapi/job_v1.c
+@@ -96,7 +96,7 @@
+ 	atomic_t *num_active_jobs = job->num_active_jobs;
+ 
+ 	if (job_v1->scheduled) {
+-		context->completed_jobs++;
++		atomic_inc(&context->completed_jobs);
+ 		wake_up_all(&context->wq);
+ 	}
+ 

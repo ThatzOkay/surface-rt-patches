@@ -1,0 +1,160 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: trace physical Surface RT resume entry
+
+Add a stackless physical resume wrapper for stage 10. It draws an orange
+stripe in the final checkpoint cell before branching to cpu_resume_arm.
+Prepare CPU physical row addresses from the pinned framebuffer pages;
+do not treat DMA or IOMMU addresses as CPU physical addresses. Clean the
+row table to memory before permitting the test.
+
+Leave the reset pulse unchanged. Skip physical framebuffer writes if the
+MMU is unexpectedly enabled, and preserve the parking-page r0 value.
+The diagnostic does not establish working idle or firmware resume.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -12,6 +12,7 @@
+ #include <linux/moduleparam.h>
+ #include <linux/module.h>
+ #include <linux/smp.h>
++#include <linux/vmalloc.h>
+ 
+ #include <soc/tegra/surface-rt-idle.h>
+ 
+@@ -24,6 +25,7 @@
+ #include <linux/unaligned.h>
+ 
+ #include <asm/barrier.h>
++#include <asm/cacheflush.h>
+ #include <asm/idmap.h>
+ #include <asm/outercache.h>
+ #include <asm/ptrace.h>
+@@ -90,6 +92,11 @@
+ static u32 __iomem *srt_screen;
+ static unsigned int srt_screen_stride;
+ static unsigned int srt_screen_checks[8];
++/* Physical addresses of 128-byte stripes, each wholly inside one page. */
++u32 tegra_srt_resume_screen_rows[64] __cacheline_aligned;
++asmlinkage void tegra_surface_rt_idle_resume(void);
++module_param_array_named(resume_screen_rows, tegra_srt_resume_screen_rows,
++			 uint, NULL, 0400);
+ module_param_array_named(screen_checks, srt_screen_checks, uint, NULL, 0400);
+ MODULE_PARM_DESC(screen_checks, "Visible checkpoints reached in reset diagnostic");
+ 
+@@ -117,6 +124,8 @@
+ {
+ #if IS_BUILTIN(CONFIG_FB)
+ 	struct fb_info *info;
++	struct page *page;
++	unsigned long address;
+ 	unsigned int cell;
+ 	bool enable;
+ 	int err;
+@@ -144,10 +153,32 @@
+ 	    info->screen_size < 192 * info->fix.line_length ||
+ 	    info->var.red.offset != 16 || info->var.red.length != 8 ||
+ 	    info->var.green.offset != 8 || info->var.green.length != 8 ||
+-	    info->var.blue.offset || info->var.blue.length != 8) {
++	    info->var.blue.offset || info->var.blue.length != 8 ||
++	    !IS_ALIGNED((unsigned long)info->screen_base, 128)) {
+ 		err = -EOPNOTSUPP;
+ 		goto put;
+ 	}
++	/* Do not assume DMA/IOMMU addresses are physical CPU addresses. */
++	for (cell = 0; cell < 64; cell++) {
++		address = (unsigned long)info->screen_base +
++			  (128 + cell) * info->fix.line_length + 1200 * 4;
++		address = ALIGN_DOWN(address, 128);
++		if (is_vmalloc_addr((void *)address))
++			page = vmalloc_to_page((void *)address);
++		else if (virt_addr_valid((void *)address))
++			page = virt_to_page((void *)address);
++		else
++			page = NULL;
++		if (!page || !pfn_valid(page_to_pfn(page)) ||
++		    upper_32_bits(page_to_phys(page))) {
++			err = -EOPNOTSUPP;
++			goto put;
++		}
++		tegra_srt_resume_screen_rows[cell] =
++			page_to_phys(page) + offset_in_page(address);
++	}
++	/* CPU1 must read the table with its MMU/cache disabled after reset. */
++	sync_cache_w(&tegra_srt_resume_screen_rows);
+ 	if (!try_module_get(info->fbops->owner)) {
+ 		err = -ENODEV;
+ 		goto put;
+@@ -342,7 +373,8 @@
+ 	}
+ 	if (count == 1000000 || !READ_ONCE(srt_mailbox_armed[1]) ||
+ 	    !READ_ONCE(srt_reset_test_inflight) ||
+-	    readl(srt_mailboxes[1] + 8) != virt_to_idmap(cpu_resume_arm) ||
++	    readl(srt_mailboxes[1] + 8) !=
++	    virt_to_idmap(tegra_surface_rt_idle_resume) ||
+ 	    (readl(car + 0x470) & BIT(1))) {
+ 		WRITE_ONCE(srt_reset_checks[4], READ_ONCE(srt_reset_checks[4]) + 1);
+ 		srt_screen_mark(7, 0xff0000);
+@@ -424,7 +456,9 @@
+ 
+ 	/* cpu_suspend has saved the Linux resume context before calling us. */
+ 	writel_relaxed(0, mailbox + 12);
+-	writel_relaxed(virt_to_idmap(cpu_resume_arm), mailbox + 8);
++	writel_relaxed(stage == 10 ?
++		       virt_to_idmap(tegra_surface_rt_idle_resume) :
++		       virt_to_idmap(cpu_resume_arm), mailbox + 8);
+ 	writel(cpu, mailbox);
+ 	srt_mailbox_armed[cpu] = true;
+ 	dsb(sy);
+diff --git a/arch/arm/mach-tegra/surface-rt-idle-sleep.S b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+--- a/arch/arm/mach-tegra/surface-rt-idle-sleep.S
++++ b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+@@ -8,6 +8,46 @@
+ .arch_extension sec
+ 
+ #ifdef CONFIG_PM_SLEEP
++/*
++ * Diagnostic-only physical entry, no stack or calls before cpu_resume_arm.
++ * Paint an orange stripe in cell eight using a cleaned physical row table.
++ * Preserve r0's parking-page value. If MMU is unexpectedly enabled, leave
++ * the original resume path unchanged rather than store to unknown aliases.
++ */
++ENTRY(tegra_surface_rt_idle_resume)
++	mrc	p15, 0, r5, c1, c0, 0
++	tst	r5, #CR_M
++	bne	cpu_resume_arm
++	mov	r7, r0
++	adr_l	r0, tegra_srt_resume_screen_rows
++	mov	r4, #64
++	movw	r3, #0x8000
++	movt	r3, #0x00ff
++1:
++	ldr	r1, [r0], #4
++	mov	r2, #32
++2:
++	str	r3, [r1], #4
++	subs	r2, r2, #1
++	bne	2b
++	/* Cortex-A9 has 32-byte lines; drain any enabled normal-world cache. */
++	tst	r5, #CR_C
++	beq	4f
++	sub	r1, r1, #128
++	mov	r2, #4
++3:
++	mcr	p15, 0, r1, c7, c10, 1
++	add	r1, r1, #32
++	subs	r2, r2, #1
++	bne	3b
++4:
++	subs	r4, r4, #1
++	bne	1b
++	dsb	sy
++	mov	r0, r7
++	b	cpu_resume_arm
++ENDPROC(tegra_surface_rt_idle_resume)
++
+ /*
+  * r0: flush/disable outer-cache callback, called with MMU on and D-cache off.
+  * Only CPU0 may call this, after all other cores have stopped allocating.

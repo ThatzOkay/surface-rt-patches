@@ -1,0 +1,68 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] mmc: sdhci-tegra: clock Tegra30 card during UHS check
+
+The MMC core checks DAT0 after switching signaling to 1.8 V. Tegra30
+clears SPI_MODE_CLKEN_OVERRIDE during reset, so the card may not see
+clocks between CMD11 and that check. Temporarily force the card clock
+and allow the card to release DAT0, then restore the original register.
+
+Adapt the Arch Surface RT workaround, but install the callback only
+for Tegra30 instead of changing every Tegra SDHCI generation. The
+callback otherwise preserves the generic DAT0 busy test.
+
+Validation: cross-build sdhci-tegra and the EFI kernel. Cold boot UHS
+negotiation, eMMC and SDIO regressions require hardware testing; this
+is a candidate and is not installed into the existing APX image.
+
+Adapted from Moudoux/surface-rt-arch, commit
+212105a123a7a40f9c0137ebd84664ac948efe3d.
+Original work: Alex <14980525+Moudoux@users.noreply.github.com>
+
+---
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -691,6 +691,34 @@
+ 				mmc_hostname(host->mmc));
+ 		autocal->pull_down_1v8_timeout = 0;
+ 	}
++}
++
++/*
++ * Tegra30 gates the card clock between transfers. During the initial
++ * 1.8 V switch, let the card see clocks before sampling DAT0. Preserve
++ * the previous clock override state for subsequent transfers.
++ */
++static int tegra30_sdhci_card_busy(struct mmc_host *mmc)
++{
++	struct sdhci_host *host = mmc_priv(mmc);
++	u32 clk_ctrl = 0, present_state;
++	bool force_clk = mmc->ios.signal_voltage == MMC_SIGNAL_VOLTAGE_180 &&
++			 mmc->ios.timing == MMC_TIMING_LEGACY;
++
++	if (force_clk) {
++		clk_ctrl = sdhci_readl(host, SDHCI_TEGRA_VENDOR_CLOCK_CTRL);
++		sdhci_writel(host,
++			     clk_ctrl | SDHCI_CLOCK_CTRL_SPI_MODE_CLKEN_OVERRIDE,
++			     SDHCI_TEGRA_VENDOR_CLOCK_CTRL);
++		usleep_range(1000, 1500);
++	}
++
++	present_state = sdhci_readl(host, SDHCI_PRESENT_STATE);
++
++	if (force_clk)
++		sdhci_writel(host, clk_ctrl, SDHCI_TEGRA_VENDOR_CLOCK_CTRL);
++
++	return !(present_state & SDHCI_DATA_0_LVL_MASK);
+ }
+ 
+ static void tegra_sdhci_request(struct mmc_host *mmc, struct mmc_request *mrq)
+@@ -1684,6 +1712,9 @@
+ 	if (soc_data->nvquirks & NVQUIRK_HAS_PADCALIB)
+ 		host->mmc_host_ops.request = tegra_sdhci_request;
+ 
++	if (soc_data == &soc_data_tegra30)
++		host->mmc_host_ops.card_busy = tegra30_sdhci_card_busy;
++
+ 	host->mmc_host_ops.hs400_enhanced_strobe =
+ 			tegra_sdhci_hs400_enhanced_strobe;
+ 

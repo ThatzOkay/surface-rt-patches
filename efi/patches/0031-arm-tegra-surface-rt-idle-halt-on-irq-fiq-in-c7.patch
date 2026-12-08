@@ -1,0 +1,32 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: surface-rt-idle: let IRQ/FIQ wake a C7 core
+
+EXPERIMENTAL (srt68). Secondary cores entering C7 (park=0) wrote only
+FLOW_CTRL_WAIT_FOR_INTERRUPT to their halt register. Upstream
+tegra30_enter_sleep (sleep-tegra30.S) and the cpu0 path in this file
+also set FLOW_CTRL_HALT_CPU_IRQ | FLOW_CTRL_HALT_CPU_FIQ, so the flow
+controller has an IRQ/FIQ source to wake the power-gated core. Without
+them a wake of a gated core may depend on the firmware alone.
+
+Hypothesis for the freeze (C7 on cpu1-3 stops the machine within about
+50 minutes, CC6 alone does not): a missed wake on a gated core. Not yet
+verified. Test: C7 on, CC6 off, same load, compare with srt67.
+
+Only the readback check (halt & GENMASK(31, 29)) is unaffected.
+---
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -797,7 +797,12 @@
+ 				 TEGRA30_FLOW_CTRL_CSR_WFE_BITMAP |
+ 				 TEGRA30_FLOW_CTRL_CSR_WFI_BITMAP)) != csr)
+ 			return -EIO;
+-		halt = park ? FLOW_CTRL_WAITEVENT : FLOW_CTRL_WAIT_FOR_INTERRUPT;
++		if (park)
++			halt = FLOW_CTRL_WAITEVENT;
++		else
++			/* As tegra30_enter_sleep: let IRQ/FIQ wake the gated core. */
++			halt = FLOW_CTRL_WAIT_FOR_INTERRUPT |
++			       FLOW_CTRL_HALT_CPU_IRQ | FLOW_CTRL_HALT_CPU_FIQ;
+ 	} else {
+ 		halt = FLOW_CTRL_WAIT_FOR_INTERRUPT |
+ 		       FLOW_CTRL_HALT_CPU_IRQ | FLOW_CTRL_HALT_CPU_FIQ;

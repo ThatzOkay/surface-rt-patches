@@ -1,0 +1,61 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: reject EFI rail-off races without warning
+
+The cluster diagnostic reaches the CPU0 sleep finisher but not the marker
+after its rail-off guard. Keep the guard, returning EBUSY without WARN_ON
+on the Surface EFI path while the secondary cores are parked. Reject a
+missing rail callback as well. Other Tegra boards keep the native warning.
+
+Add distinct pre-check and failed-check colors. These distinguish a stuck
+status read from a returned not-ready result; the current hardware evidence
+does not establish which occurred or whether warning handling was at fault.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -140,15 +140,21 @@
+ static int tegra_sleep_cpu(unsigned long v2p)
+ {
+ 	tegra_surface_rt_cluster_mark(10);
++	/* A failed EFI idle attempt must not print with the secondaries parked. */
++	if (tegra_surface_rt_efi()) {
++		if (!tegra_cpu_car_ops->rail_off_ready)
++			return -EOPNOTSUPP;
++		tegra_surface_rt_cluster_mark(19);
++		if (!tegra_cpu_rail_off_ready()) {
++			tegra_surface_rt_cluster_mark(18);
++			return -EBUSY;
++		}
++		tegra_surface_rt_cluster_mark(16);
++		return tegra_surface_rt_idle_enter(0);
++	}
+ 	if (tegra_cpu_car_ops->rail_off_ready &&
+ 	    WARN_ON(!tegra_cpu_rail_off_ready()))
+ 		return -EBUSY;
+-
+-	/* The EFI finisher stops L1 allocation before flushing/disabling L2. */
+-	if (tegra_surface_rt_efi()) {
+-		tegra_surface_rt_cluster_mark(16);
+-		return tegra_surface_rt_idle_enter(0);
+-	}
+ 
+ 	/*
+ 	 * L2 cache disabling using kernel API only allowed when all
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -137,10 +137,11 @@
+ 		0xffff00, 0x0000ff, 0x00ff00, 0xff0000,
+ 		0xff8000, 0xffffff, 0xff8000, 0xffffff,
+ 		0xff00ff, 0xff8000,
++		0xff0000, 0x0000ff,
+ 	};
+ 	static const u8 cells[] = {
+ 		0, 1, 2, 3, 4, 5, 6, 7,
+-		4, 4, 4, 5, 6, 6, 7, 7, 4, 4,
++		4, 4, 4, 5, 6, 6, 7, 7, 4, 4, 4, 4,
+ 	};
+ 
+ 	if (srt_idle_request != SRT_IDLE_ON || smp_processor_id() ||

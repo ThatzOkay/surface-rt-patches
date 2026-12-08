@@ -1,0 +1,122 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: split Surface cluster save and abort checkpoints
+
+The #40 cluster trial reached PMC setup but not the final CPU0 finisher
+checkpoint. Split cluster notification, clock/flow save, context save and
+finisher guards. Color the early-abort cleanup separately from successful
+context return, L2 resume and unpark. Track phases separately from cells
+so a later milestone can replace an earlier color in the same cell.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -127,19 +127,31 @@
+ 	WRITE_ONCE(srt_screen_checks[cell], 1);
+ }
+ 
++static unsigned long srt_cluster_seen;
++
+ void tegra_surface_rt_cluster_mark(unsigned int phase)
+ {
+ 	static const u32 colors[] = {
+ 		0xffff00, 0x0000ff, 0x00ff00, 0xff00ff,
+ 		0x00ffff, 0xffffff, 0x0080ff, 0x00ff00,
++		0xffff00, 0x0000ff, 0x00ff00, 0xff0000,
++		0xff8000, 0xffffff, 0xff8000, 0xffffff,
++		0xff00ff, 0xff8000,
++	};
++	static const u8 cells[] = {
++		0, 1, 2, 3, 4, 5, 6, 7,
++		4, 4, 4, 5, 6, 6, 7, 7, 4, 4,
+ 	};
+ 
+ 	if (srt_idle_request != SRT_IDLE_ON || smp_processor_id() ||
+ 	    phase >= ARRAY_SIZE(colors))
+ 		return;
+-	if (READ_ONCE(srt_screen_checks[phase]))
++	/* Acquire the framebuffer mapping published by the root setter. */
++	if (!smp_load_acquire(&srt_screen_enabled) ||
++	    (READ_ONCE(srt_cluster_seen) & BIT(phase)))
+ 		return;
+-	srt_screen_mark(phase, colors[phase]);
++	srt_screen_mark(cells[phase], colors[phase]);
++	WRITE_ONCE(srt_cluster_seen, READ_ONCE(srt_cluster_seen) | BIT(phase));
+ }
+ 
+ static int srt_screen_set(const char *value, const struct kernel_param *param)
+@@ -480,6 +492,8 @@
+ 		if (err)
+ 			return err;
+ 	}
++	if (!cpu)
++		tegra_surface_rt_cluster_mark(17);
+ 
+ 	debug = srt_idle_defer && stage == 3 && srt_debug_entries[cpu]++ < 4;
+ 	mailbox = srt_mailboxes[cpu];
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -139,13 +139,16 @@
+ 
+ static int tegra_sleep_cpu(unsigned long v2p)
+ {
++	tegra_surface_rt_cluster_mark(10);
+ 	if (tegra_cpu_car_ops->rail_off_ready &&
+ 	    WARN_ON(!tegra_cpu_rail_off_ready()))
+ 		return -EBUSY;
+ 
+ 	/* The EFI finisher stops L1 allocation before flushing/disabling L2. */
+-	if (tegra_surface_rt_efi())
++	if (tegra_surface_rt_efi()) {
++		tegra_surface_rt_cluster_mark(16);
+ 		return tegra_surface_rt_idle_enter(0);
++	}
+ 
+ 	/*
+ 	 * L2 cache disabling using kernel API only allowed when all
+@@ -207,11 +210,15 @@
+ 	tegra_surface_rt_cluster_mark(3);
+ 
+ 	cpu_cluster_pm_enter();
++	tegra_surface_rt_cluster_mark(8);
+ 	suspend_cpu_complex();
++	tegra_surface_rt_cluster_mark(9);
+ 
+ 	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, &tegra_sleep_cpu);
+ 	if (!err)
+ 		tegra_surface_rt_cluster_mark(5);
++	else
++		tegra_surface_rt_cluster_mark(11);
+ 
+ 	/*
+ 	 * Resume L2 cache if it wasn't re-enabled early during resume,
+@@ -222,9 +229,15 @@
+ 	outer_resume();
+ 	if (!err)
+ 		tegra_surface_rt_cluster_mark(6);
++	else
++		tegra_surface_rt_cluster_mark(12);
+ 
+ 	restore_cpu_complex();
++	if (err)
++		tegra_surface_rt_cluster_mark(13);
+ 	cpu_cluster_pm_exit();
++	if (err)
++		tegra_surface_rt_cluster_mark(14);
+ 
+ 	call_firmware_op(prepare_idle, TF_PM_MODE_NONE);
+ 
+diff --git a/drivers/cpuidle/cpuidle-tegra.c b/drivers/cpuidle/cpuidle-tegra.c
+--- a/drivers/cpuidle/cpuidle-tegra.c
++++ b/drivers/cpuidle/cpuidle-tegra.c
+@@ -126,6 +126,8 @@
+ 		tegra_cpuidle_unpark_secondary_cpus();
+ 		if (!ret)
+ 			tegra_surface_rt_cluster_mark(7);
++		else
++			tegra_surface_rt_cluster_mark(15);
+ 	}
+ 
+ 	if (tegra_surface_rt_efi())

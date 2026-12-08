@@ -1,0 +1,36 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: isolate cluster stage barriers for diagnosis
+
+Full C-side tracing passed repeated cluster returns, while physical-only
+and unarmed tests lost responsiveness. Add a root-only diagnostic switch
+for a DSB SY at each recorded live stage, independent of framebuffer
+arming or drawing. Default off preserves the prior behavior.
+
+This separates an ordering hypothesis from screen stores and longer
+painting delays. It is not an established idle fix.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -95,6 +95,9 @@
+ /* Temporary diagnostic: direct WC framebuffer stores, never console calls. */
+ static bool srt_screen_enabled;
+ static bool srt_screen_c_writes = true;
++static bool srt_stage_barrier;
++module_param_named(stage_barrier, srt_stage_barrier, bool, 0600);
++MODULE_PARM_DESC(stage_barrier, "Diagnostic full-system barrier at live cluster stages");
+ module_param_named(screen_c_writes, srt_screen_c_writes, bool, 0600);
+ MODULE_PARM_DESC(screen_c_writes, "Enable C-side screen writes; physical trace unchanged");
+ static u32 __iomem *srt_screen;
+@@ -260,6 +263,9 @@
+ 	    cpu >= SRT_CPU_COUNT || stage > 255)
+ 		return;
+ 	WRITE_ONCE(srt_cluster_cpu_stage[cpu], stage);
++	/* Isolate ordering from framebuffer stores; never enabled by default. */
++	if (READ_ONCE(srt_stage_barrier))
++		dsb(sy);
+ 	/* Acquire the WC mapping pinned by the explicit diagnostic setter. */
+ 	if (!READ_ONCE(srt_screen_c_writes) ||
+ 	    !smp_load_acquire(&srt_screen_enabled))

@@ -1,0 +1,37 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: dts: tegra30: disable unused Surface EFI TWD timer
+
+Tegra30 prefers its DVFS-independent Tegra clockevents over Cortex-A9
+TWD. The unused TWD still registers a CPU-clock notifier that synchronously
+calls every CPU. A Surface EFI cluster-idle test captured an ondemand
+worker blocked in that notifier's cross-call completion wait.
+
+Disable TWD only in the Surface RT EFI tree. Keep the active Tegra timers
+and CPU frequency scaling. This removes the captured blocking dependency;
+it does not explain the missing cross-call completion or replace the
+separate opt-in poke retry diagnostic.
+
+Checked with kernel #62 and a separate DTB differing by this status only:
+one-return, 32-return and eight repeated 32-return trials passed both with
+compact tracing and with screen tracing unarmed. Dirty-memory, USB direct
+read and WiFi ping checks passed; SSH remained responsive. Poke retry was
+enabled in both boots. Unrestricted idle remains under validation.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+--- a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt-efi.dts
++++ b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt-efi.dts
+@@ -26,6 +26,13 @@
+ 	nvidia,suspend-mode = <2>;
+ };
+ 
++/* Tegra clockevents stay independent of CPU DVFS. Avoid the unused TWD's
++ * synchronous frequency-change cross-calls during stock-EFI cluster idle.
++ */
++&{/timer@50040600} {
++	status = "disabled";
++};
++
+ /* Windows firmware may leave the PL310 prefetch control register at zero.
+  * Match the Tegra30 prefetch setting used by the Arch Surface RT project.
+  * Enable/disable remains owned by the existing Surface secure-monitor ops.

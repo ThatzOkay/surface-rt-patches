@@ -1,0 +1,116 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] cpuidle: bound Surface poke recovery and report exhaustion
+
+The opt-in Surface poke retry is required by the current EFI idle setup,
+but a failed resend previously fell back into a silent indefinite wait.
+
+Allow at most three call-function IPIs per pending wait, with up to 1 ms
+of IRQ-enabled delivery time after each. Preserve the existing counter
+semantics: count and cleared describe waits, extra counts further IPIs.
+Latch the first exhausted wait snapshot per CPU, count exhausted waits,
+and issue a deferred one-time warning without taking console locks.
+
+The original pending wait is retained after exhaustion. Returning before
+its callback runs would violate coupled-idle bookkeeping. This adds
+bounded recovery and failure evidence, not a proven root-cause fix or a
+safe escape from a callback that never completes.
+
+Checked by rebuilding the ARM EFI kernel and replaying the compiled wait
+and callback with modeled delivery on each retry, delayed delivery,
+exhaustion and late completion. Hardware testing remains pending.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+--- a/drivers/cpuidle/coupled.c
++++ b/drivers/cpuidle/coupled.c
+@@ -137,12 +137,25 @@
+ static bool srt_poke_retry;
+ static unsigned int srt_poke_retry_count[4];
+ static unsigned int srt_poke_retry_cleared[4];
++static unsigned int srt_poke_retry_extra[4];
++static unsigned int srt_poke_retry_exhausted[4];
++/* First exhausted wait per CPU; same five-word layout as the live snapshot. */
++static unsigned int srt_poke_retry_failure[20];
+ module_param_named(srt_poke_retry, srt_poke_retry, bool, 0600);
+ module_param_array_named(srt_poke_retry_count, srt_poke_retry_count,
+ 			 uint, NULL, 0400);
+ module_param_array_named(srt_poke_retry_cleared, srt_poke_retry_cleared,
+ 			 uint, NULL, 0400);
+-MODULE_PARM_DESC(srt_poke_retry, "Diagnostic one-time call-function IPI retry after 100us");
++module_param_array_named(srt_poke_retry_extra, srt_poke_retry_extra,
++			 uint, NULL, 0400);
++module_param_array_named(srt_poke_retry_exhausted, srt_poke_retry_exhausted,
++			 uint, NULL, 0400);
++module_param_array_named(srt_poke_retry_failure, srt_poke_retry_failure,
++			 uint, NULL, 0400);
++MODULE_PARM_DESC(srt_poke_retry, "Bounded Surface call-function IPI recovery");
++MODULE_PARM_DESC(srt_poke_retry_extra, "Additional IPIs after the first retry");
++MODULE_PARM_DESC(srt_poke_retry_exhausted, "Waits still pending after three IPIs");
++MODULE_PARM_DESC(srt_poke_retry_failure, "First exhausted wait snapshot per CPU");
+ module_param_array_named(srt_coupled_snapshot, srt_coupled_snapshot,
+ 			 uint, NULL, 0400);
+ #endif
+@@ -460,7 +473,7 @@
+ 					    struct cpuidle_driver *drv,
+ 					    int state)
+ {
+-	unsigned int cpu = dev->cpu;
++	unsigned int cpu = dev->cpu, attempt, tick, word, base = cpu * 5;
+ 
+ 	if (!READ_ONCE(srt_poke_retry) || cpu >= 4 || irqs_disabled() ||
+ 	    !tegra_surface_rt_cluster_idle_ready() ||
+@@ -470,16 +483,46 @@
+ 
+ 	/* Allow ordinary delivery first; interrupts remain enabled. */
+ 	udelay(100);
++	for (attempt = 0; attempt < 3; attempt++) {
++		if (!cpumask_test_cpu(cpu, &cpuidle_coupled_poke_pending))
++			return attempt != 0;
++		cpuidle_srt_coupled_stage(dev, drv, state, 0x5e);
++		if (!cpumask_test_cpu(cpu, &cpuidle_coupled_poke_pending))
++			return attempt != 0;
++		if (!attempt)
++			WRITE_ONCE(srt_poke_retry_count[cpu],
++				   READ_ONCE(srt_poke_retry_count[cpu]) + 1);
++		else
++			WRITE_ONCE(srt_poke_retry_extra[cpu],
++				   READ_ONCE(srt_poke_retry_extra[cpu]) + 1);
++		/* Re-notify the queue; never clear its bit or run callbacks. */
++		arch_send_call_function_single_ipi(cpu);
++		cpuidle_srt_coupled_stage(dev, drv, state, 0x5f);
++		/* Up to 1ms for delivery before another IPI; no sleeping here. */
++		for (tick = 0; tick < 10; tick++) {
++			if (!cpumask_test_cpu(cpu,
++					      &cpuidle_coupled_poke_pending))
++				return true;
++			udelay(100);
++		}
++	}
+ 	if (!cpumask_test_cpu(cpu, &cpuidle_coupled_poke_pending))
+-		return false;
+-	cpuidle_srt_coupled_stage(dev, drv, state, 0x5e);
+-	if (!cpumask_test_cpu(cpu, &cpuidle_coupled_poke_pending))
+-		return false;
+-	WRITE_ONCE(srt_poke_retry_count[cpu],
+-		   READ_ONCE(srt_poke_retry_count[cpu]) + 1);
+-	/* Re-notify the queue; never clear its pending bit or run callbacks. */
+-	arch_send_call_function_single_ipi(cpu);
++		return true;
++
+ 	cpuidle_srt_coupled_stage(dev, drv, state, 0x5f);
++	if (!READ_ONCE(srt_poke_retry_exhausted[cpu])) {
++		for (word = 0; word < 5; word++)
++			WRITE_ONCE(srt_poke_retry_failure[base + word],
++				   READ_ONCE(srt_coupled_snapshot[base + word]));
++	}
++	WRITE_ONCE(srt_poke_retry_exhausted[cpu],
++		   READ_ONCE(srt_poke_retry_exhausted[cpu]) + 1);
++	/* Console locking is unsafe while the other CPUs wait in idle. */
++	printk_deferred_once(KERN_WARNING
++		"cpuidle: Surface CPU%u poke pending after 3 IPIs/3ms; "
++		"retaining callback wait; inspect coupled.srt_poke_retry_failure\n",
++		cpu);
++	/* Leaving with a queued callback would violate coupled bookkeeping. */
+ 	return true;
+ }
+ 

@@ -1,0 +1,271 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] cpuidle: trace Surface coupled re-entry and poke waits
+
+The last visible exit stage can remain 44 while a later coupled entry
+waits before the next driver callback. Add compact stage boundaries for
+governor callbacks, next-hrtimer publication, coupled wait/ready loops
+and the IRQ-enabled clear_pokes wait.
+
+Keep best-effort per-core snapshots of stage, ready/waiting counts,
+reschedule/IRQ flags and poke masks. These are diagnostic observations;
+no queue, interrupt or idle bookkeeping is cleared or repaired.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/drivers/cpuidle/cpuidle.h b/drivers/cpuidle/cpuidle.h
+--- a/drivers/cpuidle/cpuidle.h
++++ b/drivers/cpuidle/cpuidle.h
+@@ -18,12 +18,39 @@
+ 	    tegra_surface_rt_cluster_idle_ready())
+ 		tegra_surface_rt_cluster_cpu_stage(dev->cpu, stage);
+ }
++
++static inline void cpuidle_srt_loop_stage(struct cpuidle_device *dev,
++					  struct cpuidle_driver *drv,
++					  unsigned int stage)
++{
++	if (dev && drv && drv->state_count > 2 &&
++	    !READ_ONCE(dev->states_usage[2].disable))
++		cpuidle_srt_stage(dev, drv, 2, stage);
++}
++
++static inline void cpuidle_srt_reflect_stage(struct cpuidle_device *dev,
++					     unsigned int stage)
++{
++	cpuidle_srt_loop_stage(dev, cpuidle_get_cpu_driver(dev), stage);
++}
+ #else
+ static inline void cpuidle_srt_stage(struct cpuidle_device *dev,
+ 				     struct cpuidle_driver *drv,
+ 				     int index, unsigned int stage)
+ {
+ }
++
++static inline void cpuidle_srt_loop_stage(struct cpuidle_device *dev,
++					  struct cpuidle_driver *drv,
++					  unsigned int stage)
++{
++}
++
++static inline void cpuidle_srt_reflect_stage(struct cpuidle_device *dev,
++					     unsigned int stage)
++{
++}
++
+ #endif
+ 
+ /* For internal use only */
+diff --git a/drivers/cpuidle/cpuidle.c b/drivers/cpuidle/cpuidle.c
+--- a/drivers/cpuidle/cpuidle.c
++++ b/drivers/cpuidle/cpuidle.c
+@@ -364,7 +364,12 @@
+ int cpuidle_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+ 		   bool *stop_tick)
+ {
+-	return cpuidle_curr_governor->select(drv, dev, stop_tick);
++	int index;
++
++	cpuidle_srt_loop_stage(dev, drv, 0x62);
++	index = cpuidle_curr_governor->select(drv, dev, stop_tick);
++	cpuidle_srt_loop_stage(dev, drv, 0x63);
++	return index;
+ }
+ 
+ /**
+@@ -388,14 +393,18 @@
+ 	 * useful for consumers outside cpuidle, we rely on that the governor's
+ 	 * ->select() callback have decided, whether to stop the tick or not.
+ 	 */
++	cpuidle_srt_stage(dev, drv, index, 0x60);
+ 	WRITE_ONCE(dev->next_hrtimer, tick_nohz_get_next_hrtimer());
++	cpuidle_srt_stage(dev, drv, index, 0x61);
+ 
+ 	if (cpuidle_state_is_coupled(drv, index))
+ 		ret = cpuidle_enter_state_coupled(dev, drv, index);
+ 	else
+ 		ret = cpuidle_enter_state(dev, drv, index);
+ 
++	cpuidle_srt_stage(dev, drv, index, 0x68);
+ 	WRITE_ONCE(dev->next_hrtimer, 0);
++	cpuidle_srt_stage(dev, drv, index, 0x69);
+ 	return ret;
+ }
+ 
+@@ -409,8 +418,10 @@
+  */
+ void cpuidle_reflect(struct cpuidle_device *dev, int index)
+ {
++	cpuidle_srt_reflect_stage(dev, 0x64);
+ 	if (cpuidle_curr_governor->reflect && index >= 0)
+ 		cpuidle_curr_governor->reflect(dev, index);
++	cpuidle_srt_reflect_stage(dev, 0x65);
+ }
+ 
+ /*
+diff --git a/drivers/cpuidle/coupled.c b/drivers/cpuidle/coupled.c
+--- a/drivers/cpuidle/coupled.c
++++ b/drivers/cpuidle/coupled.c
+@@ -11,6 +11,7 @@
+ #include <linux/cpu.h>
+ #include <linux/cpuidle.h>
+ #include <linux/mutex.h>
++#include <linux/moduleparam.h>
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -128,6 +129,38 @@
+  */
+ static cpumask_t cpuidle_coupled_poked;
+ 
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++/* Per CPU: stage, ready/waiting counts, flags, pending mask, poked mask. */
++static unsigned int srt_coupled_snapshot[20];
++module_param_array_named(srt_coupled_snapshot, srt_coupled_snapshot,
++			 uint, NULL, 0400);
++#endif
++
++static void cpuidle_srt_coupled_stage(struct cpuidle_device *dev,
++				      struct cpuidle_driver *drv,
++				      int state, unsigned int stage)
++{
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++	unsigned int cpu = dev->cpu, base = cpu * 5;
++	struct cpuidle_coupled *coupled = dev->coupled;
++
++	if (cpu >= 4 || !coupled ||
++	    !(drv->states[state].flags & CPUIDLE_FLAG_COUPLED) ||
++	    !tegra_surface_rt_cluster_idle_ready())
++		return;
++	WRITE_ONCE(srt_coupled_snapshot[base + 1],
++		   atomic_read(&coupled->ready_waiting_counts));
++	WRITE_ONCE(srt_coupled_snapshot[base + 2],
++		   !!need_resched() | (!!irqs_disabled() << 1));
++	WRITE_ONCE(srt_coupled_snapshot[base + 3],
++		   READ_ONCE(cpumask_bits(&cpuidle_coupled_poke_pending)[0]));
++	WRITE_ONCE(srt_coupled_snapshot[base + 4],
++		   READ_ONCE(cpumask_bits(&cpuidle_coupled_poked)[0]));
++	WRITE_ONCE(srt_coupled_snapshot[base], stage);
++	cpuidle_srt_stage(dev, drv, state, stage);
++#endif
++}
++
+ /**
+  * cpuidle_coupled_parallel_barrier - synchronize all online coupled cpus
+  * @dev: cpuidle_device of the calling cpu
+@@ -413,7 +446,9 @@
+ 
+ /**
+  * cpuidle_coupled_clear_pokes - spin until the poke interrupt is processed
+- * @cpu: this cpu
++ * @dev: this CPU idle device
++ * @drv: idle driver
++ * @state: requested coupled state
+  *
+  * Turns on interrupts and spins until any outstanding poke interrupts have
+  * been processed and the poke bit has been cleared.
+@@ -424,15 +459,21 @@
+  *
+  * Returns 0 if no poke was pending, 1 if a poke was cleared.
+  */
+-static int cpuidle_coupled_clear_pokes(int cpu)
+-{
++static int cpuidle_coupled_clear_pokes(struct cpuidle_device *dev,
++				       struct cpuidle_driver *drv, int state)
++{
++	int cpu = dev->cpu;
++
+ 	if (!cpumask_test_cpu(cpu, &cpuidle_coupled_poke_pending))
+ 		return 0;
+ 
++	cpuidle_srt_coupled_stage(dev, drv, state, 0x5b);
+ 	local_irq_enable();
++	cpuidle_srt_coupled_stage(dev, drv, state, 0x5c);
+ 	while (cpumask_test_cpu(cpu, &cpuidle_coupled_poke_pending))
+ 		cpu_relax();
+ 	local_irq_disable();
++	cpuidle_srt_coupled_stage(dev, drv, state, 0x5d);
+ 
+ 	return 1;
+ }
+@@ -472,14 +513,18 @@
+ 	if (!coupled)
+ 		return -EINVAL;
+ 
++	cpuidle_srt_coupled_stage(dev, drv, next_state, 0x50);
+ 	while (coupled->prevent) {
+-		cpuidle_coupled_clear_pokes(dev->cpu);
++		cpuidle_srt_coupled_stage(dev, drv, next_state, 0x51);
++		cpuidle_coupled_clear_pokes(dev, drv, next_state);
+ 		if (need_resched()) {
+ 			local_irq_enable();
+ 			return entered_state;
+ 		}
++		cpuidle_srt_coupled_stage(dev, drv, next_state, 0x54);
+ 		entered_state = cpuidle_enter_state(dev, drv,
+ 			drv->safe_state_index);
++		cpuidle_srt_coupled_stage(dev, drv, next_state, 0x55);
+ 		local_irq_disable();
+ 	}
+ 
+@@ -487,6 +532,7 @@
+ 	smp_rmb();
+ 
+ reset:
++	cpuidle_srt_coupled_stage(dev, drv, next_state, 0x52);
+ 	cpumask_clear_cpu(dev->cpu, &cpuidle_coupled_poked);
+ 
+ 	w = cpuidle_coupled_set_waiting(dev->cpu, coupled, next_state);
+@@ -513,7 +559,8 @@
+ 	 */
+ 	while (!cpuidle_coupled_cpus_waiting(coupled) ||
+ 			!cpumask_test_cpu(dev->cpu, &cpuidle_coupled_poked)) {
+-		if (cpuidle_coupled_clear_pokes(dev->cpu))
++		cpuidle_srt_coupled_stage(dev, drv, next_state, 0x53);
++		if (cpuidle_coupled_clear_pokes(dev, drv, next_state))
+ 			continue;
+ 
+ 		if (need_resched()) {
+@@ -526,12 +573,15 @@
+ 			goto out;
+ 		}
+ 
++		cpuidle_srt_coupled_stage(dev, drv, next_state, 0x54);
+ 		entered_state = cpuidle_enter_state(dev, drv,
+ 			drv->safe_state_index);
++		cpuidle_srt_coupled_stage(dev, drv, next_state, 0x55);
+ 		local_irq_disable();
+ 	}
+ 
+-	cpuidle_coupled_clear_pokes(dev->cpu);
++	cpuidle_srt_coupled_stage(dev, drv, next_state, 0x56);
++	cpuidle_coupled_clear_pokes(dev, drv, next_state);
+ 	if (need_resched()) {
+ 		cpuidle_coupled_set_not_waiting(dev->cpu, coupled);
+ 		goto out;
+@@ -552,6 +602,7 @@
+ 	 * another cpu leaves idle and decrements the waiting counter.
+ 	 */
+ 
++	cpuidle_srt_coupled_stage(dev, drv, next_state, 0x57);
+ 	cpuidle_coupled_set_ready(coupled);
+ 	while (!cpuidle_coupled_cpus_ready(coupled)) {
+ 		/* Check if any other cpus bailed out of idle. */
+@@ -561,6 +612,8 @@
+ 
+ 		cpu_relax();
+ 	}
++
++	cpuidle_srt_coupled_stage(dev, drv, next_state, 0x58);
+ 
+ 	/*
+ 	 * Make sure read of all cpus ready is done before reading pending pokes
+@@ -577,7 +630,9 @@
+ 	 * it, and it's too late to turn on interrupts here, so reset the
+ 	 * coupled idle state of all cpus and retry.
+ 	 */
++	cpuidle_srt_coupled_stage(dev, drv, next_state, 0x59);
+ 	if (cpuidle_coupled_any_pokes_pending(coupled)) {
++		cpuidle_srt_coupled_stage(dev, drv, next_state, 0x5a);
+ 		cpuidle_coupled_set_done(dev->cpu, coupled);
+ 		/* Wait for all cpus to see the pending pokes */
+ 		cpuidle_coupled_parallel_barrier(dev, &coupled->abort_barrier);

@@ -1,0 +1,156 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: trace Surface CPU0 cache and physical resume
+
+The quiet cluster trial reaches the CPU0 cache-off entry marker but does
+not record a suspend return. Add a stackless AAPCS leaf that writes only
+explicitly armed WC rows. Mark completed L1 flush, L2 flush, secure L2
+disable and IRQ-abort SMC return, once each. Preserve the live callback
+and SCTLR registers; do not add console, allocation or locking calls.
+
+Cluster screen arming also selects CPU0 for the physical resume stripe.
+Secondary-only diagnostics retain CPU1. Keep cache-off seen state isolated
+and cleaned before arming; do not depend on DMA addresses for either map.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -99,6 +99,9 @@
+ static unsigned int srt_screen_checks[8];
+ /* Physical addresses of 128-byte stripes, each wholly inside one page. */
+ u32 tegra_srt_resume_screen_rows[64] __cacheline_aligned;
++/* WC virtual rows for the CPU0 MMU-on, cache-off diagnostic stripe. */
++u32 tegra_srt_cpu0_cache_rows[64] __cacheline_aligned;
++u32 tegra_srt_cpu0_cache_seen __cacheline_aligned;
+ /* Read uncached after the trial: ACTLR before, requested, after, used flag. */
+ u32 tegra_srt_actlr_trace[4] __cacheline_aligned;
+ asmlinkage void tegra_surface_rt_idle_resume(void);
+@@ -213,9 +216,15 @@
+ 		}
+ 		tegra_srt_resume_screen_rows[cell] =
+ 			page_to_phys(page) + offset_in_page(address);
+-	}
+-	/* CPU1 must read the table with its MMU/cache disabled after reset. */
++		if (srt_idle_request == SRT_IDLE_ON)
++			tegra_srt_cpu0_cache_rows[cell] =
++				(unsigned long)info->screen_base +
++				(128 + cell) * info->fix.line_length + 656 * 4;
++	}
++	/* Resume and cache-off assembly read these tables without dirty aliases. */
+ 	sync_cache_w(&tegra_srt_resume_screen_rows);
++	sync_cache_w(&tegra_srt_cpu0_cache_rows);
++	sync_cache_w(&tegra_srt_cpu0_cache_seen);
+ 	sync_cache_w(&tegra_srt_actlr_trace);
+ 	if (!try_module_get(info->fbops->owner)) {
+ 		err = -ENODEV;
+@@ -444,12 +453,15 @@
+ static struct irq_work srt_reset_work = IRQ_WORK_INIT_HARD(srt_reset_cpu1_work);
+ 
+ asmlinkage void tegra_surface_rt_idle_cpu0(void (*disable_outer)(void));
++asmlinkage void tegra_surface_rt_cpu0_cache_mark(unsigned int phase);
+ 
+ static void notrace srt_flush_disable_outer(void)
+ {
+ #ifdef CONFIG_OUTER_CACHE
+ 	outer_flush_all();
++	tegra_surface_rt_cpu0_cache_mark(1);
+ 	outer_cache.disable();
++	tegra_surface_rt_cpu0_cache_mark(2);
+ #endif
+ }
+ 
+diff --git a/arch/arm/mach-tegra/surface-rt-idle-sleep.S b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+--- a/arch/arm/mach-tegra/surface-rt-idle-sleep.S
++++ b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+@@ -21,6 +21,54 @@
+ ENDPROC(tegra_surface_rt_idle_resume)
+ 
+ /*
++ * Optional CPU0 WC stripe: r0 is phase 0..3. MMU must remain on.
++ * Stackless AAPCS leaf, clobbering only r0-r3/ip and flags. The isolated
++ * seen line is cleaned before arming and touched only by this cache-off
++ * path. Paint each phase once to avoid delaying every idle attempt.
++ */
++ENTRY(tegra_surface_rt_cpu0_cache_mark)
++	cmp	r0, #3
++	bhi	.Lcpu0_mark_done
++	mrc	p15, 0, r1, c0, c0, 5
++	and	r1, r1, #3
++	cmp	r1, #0
++	bne	.Lcpu0_mark_done
++	mrc	p15, 0, r1, c1, c0, 0
++	tst	r1, #CR_M
++	beq	.Lcpu0_mark_done
++	adr_l	r1, tegra_srt_cpu0_cache_rows
++	ldr	r2, [r1]
++	cmp	r2, #0
++	beq	.Lcpu0_mark_done
++	adr_l	r1, tegra_srt_cpu0_cache_seen
++	ldr	r2, [r1]
++	mov	r3, #1
++	lsl	r3, r3, r0
++	tst	r2, r3
++	bne	.Lcpu0_mark_done
++	orr	r2, r2, r3
++	str	r2, [r1]
++	adr	r1, .Lcpu0_mark_colors
++	ldr	r0, [r1, r0, lsl #2]
++	adr_l	r1, tegra_srt_cpu0_cache_rows
++	mov	ip, #64
++.Lcpu0_mark_row:
++	ldr	r2, [r1], #4
++	mov	r3, #32
++.Lcpu0_mark_pixels:
++	str	r0, [r2], #4
++	subs	r3, r3, #1
++	bne	.Lcpu0_mark_pixels
++	subs	ip, ip, #1
++	bne	.Lcpu0_mark_row
++	dsb	sy
++.Lcpu0_mark_done:
++	ret	lr
++.Lcpu0_mark_colors:
++	.word	0x0000ff, 0xff00ff, 0xff8000, 0xffffff
++ENDPROC(tegra_surface_rt_cpu0_cache_mark)
++
++/*
+  * r0: flush/disable outer-cache callback, called with MMU on and D-cache off.
+  * Only CPU0 may call this, after all other cores have stopped allocating.
+  * Restore the original normal-world SCTLR if firmware aborts for an IRQ.
+@@ -36,6 +84,8 @@
+ 	isb
+ 	bl	v7_flush_dcache_all
+ 	dsb
++	mov	r0, #0
++	bl	tegra_surface_rt_cpu0_cache_mark
+ 	blx	r7
+ 	dsb
+ 	mov	r0, #5
+@@ -43,6 +93,8 @@
+ 	mov	r2, #2
+ 	mov	r3, #0
+ 	smc	#0
++	mov	r0, #3
++	bl	tegra_surface_rt_cpu0_cache_mark
+ 	mcr	p15, 0, r8, c1, c0, 0
+ 	isb
+ 	ldmfd	sp!, {r4-r12, pc}
+diff --git a/arch/arm/include/asm/surface-rt-idle-trace.h b/arch/arm/include/asm/surface-rt-idle-trace.h
+--- a/arch/arm/include/asm/surface-rt-idle-trace.h
++++ b/arch/arm/include/asm/surface-rt-idle-trace.h
+@@ -14,7 +14,13 @@
+ #if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
+ 	mrc	p15, 0, \control, c0, c0, 5
+ 	and	\control, \control, #3
+-	cmp	\control, #1
++	/* Cluster tracing selects CPU0; secondary-only tracing selects CPU1. */
++	adr_l	\table, tegra_srt_cpu0_cache_rows
++	ldr	\ptr, [\table]
++	cmp	\ptr, #0
++	moveq	\ptr, #1
++	movne	\ptr, #0
++	cmp	\control, \ptr
+ 	bne	.Lsrt_done\@
+ 	mrc	p15, 0, \control, c1, c0, 0
+ 	tst	\control, #CR_M

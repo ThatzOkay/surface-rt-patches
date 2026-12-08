@@ -1,0 +1,70 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: let Surface idle firmware own L2 shutdown
+
+The CPU0 trace reaches the completed L2 flush but not the return from
+outer_cache.disable(). Runtime callback inspection confirms the separate
+(2,1) secure service. The stock (5,1,2,0) idle service already disables and
+cleans secure L1, stops secure coherency, then disables L2 and records its
+ownership marker. Leave L2 enabled after Linux's flush and let that path
+perform the shutdown. Do not bypass rail/reset or flow-controller guards.
+
+On IRQ abort firmware restores the L2 state it changed. The existing
+Linux outer_resume enable/FLZ calls remain idempotent. Reposition the
+orange diagnostic to mean flush handoff ready, with L2 left to firmware.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -452,16 +452,15 @@
+ 
+ static struct irq_work srt_reset_work = IRQ_WORK_INIT_HARD(srt_reset_cpu1_work);
+ 
+-asmlinkage void tegra_surface_rt_idle_cpu0(void (*disable_outer)(void));
++asmlinkage void tegra_surface_rt_idle_cpu0(void (*flush_outer)(void));
+ asmlinkage void tegra_surface_rt_cpu0_cache_mark(unsigned int phase);
+ 
+-static void notrace srt_flush_disable_outer(void)
++static void notrace srt_flush_outer(void)
+ {
+ #ifdef CONFIG_OUTER_CACHE
+ 	outer_flush_all();
+ 	tegra_surface_rt_cpu0_cache_mark(1);
+-	outer_cache.disable();
+-	tegra_surface_rt_cpu0_cache_mark(2);
++	/* The idle SMC flushes secure L1 before taking ownership of L2. */
+ #endif
+ }
+ 
+@@ -619,7 +618,7 @@
+ 		srt_monitor_idle(1, park);
+ 	} else {
+ 		tegra_surface_rt_cluster_mark(4);
+-		tegra_surface_rt_idle_cpu0(srt_flush_disable_outer);
++		tegra_surface_rt_idle_cpu0(srt_flush_outer);
+ 	}
+ 	if (debug)
+ 		pr_info("CPU%u SMC returned without reset\n", cpu);
+diff --git a/arch/arm/mach-tegra/surface-rt-idle-sleep.S b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+--- a/arch/arm/mach-tegra/surface-rt-idle-sleep.S
++++ b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+@@ -69,7 +69,7 @@
+ ENDPROC(tegra_surface_rt_cpu0_cache_mark)
+ 
+ /*
+- * r0: flush/disable outer-cache callback, called with MMU on and D-cache off.
++ * r0: outer-cache flush callback, called with MMU on and D-cache off.
+  * Only CPU0 may call this, after all other cores have stopped allocating.
+  * Restore the original normal-world SCTLR if firmware aborts for an IRQ.
+  * A physical resume instead uses the mailbox's cpu_resume_arm entry.
+@@ -88,6 +88,9 @@
+ 	bl	tegra_surface_rt_cpu0_cache_mark
+ 	blx	r7
+ 	dsb
++	/* Leave L2 enabled: the idle SMC stops secure L1 before disabling it. */
++	mov	r0, #2
++	bl	tegra_surface_rt_cpu0_cache_mark
+ 	mov	r0, #5
+ 	mov	r1, #1
+ 	mov	r2, #2

@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "tegra30-microsoft-surface-rt.dts"
+
+/*
+ * Temporary Microsoft Surface RT device-tree for EFI booting.
+ */
+
+/ {
+	compatible = "microsoft,surface-rt-efi", "microsoft,surface-rt", "nvidia,tegra30";
+
+	/* The EFI memory map determines usable RAM and firmware reservations. */
+
+	firmware {
+		trusted-foundations {
+			compatible = "tlm,trusted-foundations";
+			tlm,version-major = <0x0>;
+			tlm,version-minor = <0x0>;
+			tlm,microsoft-surface-rt;
+		};
+	};
+};
+
+&tegra_pmc {
+	/* CPU idle is gated separately; retain the board's LP2 timings. */
+	nvidia,suspend-mode = <2>;
+};
+
+/* Tegra clockevents stay independent of CPU DVFS. Avoid the unused TWD's
+ * synchronous frequency-change cross-calls during stock-EFI cluster idle.
+ */
+&{/timer@50040600} {
+	status = "disabled";
+};
+
+/* Windows firmware may leave the PL310 prefetch control register at zero.
+ * Match the Tegra30 prefetch setting used by the Arch Surface RT project.
+ * Enable/disable remains owned by the existing Surface secure-monitor ops.
+ */
+&{/cache-controller@50043000} {
+	prefetch-data = <1>;
+	prefetch-instr = <1>;
+	arm,prefetch-offset = <7>;
+};
+
+/* PD4 is a GPIO output. Do not select a reserved peripheral function. */
+&{/pinmux@70000868/pinmux/wifi-power} {
+	/delete-property/ nvidia,function;
+};
+
+/* p215 combo firmware: the driver's low-level wake IRQ conflicts with
+ * the active-high PU5 line. Keep Wi-Fi wake disabled for this EFI trial.
+ */
+&{/mmc@78000400/wifi@1} {
+	/delete-property/ interrupt-parent;
+	/delete-property/ interrupts;
+};

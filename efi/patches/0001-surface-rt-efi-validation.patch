@@ -1,0 +1,51 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: dts: tegra30: prepare Surface RT EFI validation
+
+Remove the stale DT-only RAM cap: EFI imports its own memory map.
+Keep hardware inherited from the APX tree. Add EFI-only prefetch and
+WLAN wake adjustments from the Arch Surface RT investigation. LP2
+remains disabled. This is a build-tested candidate, not a hardware fix
+for the unexplained RAM failure.
+
+---
+--- a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt-efi.dts
++++ b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt-efi.dts
+@@ -9,10 +9,7 @@
+ / {
+ 	compatible = "microsoft,surface-rt-efi", "microsoft,surface-rt", "nvidia,tegra30";
+ 
+-	/* 1 GiB is wrong size but 2GB causes issues with EFI */
+-	memory@80000000 {
+-		reg = <0x80000000 0x40000000>;
+-	};
++	/* The EFI memory map determines usable RAM and firmware reservations. */
+ 
+ 	firmware {
+ 		trusted-foundations {
+@@ -28,3 +25,26 @@
+ 	/* CPU Idle does not work yet, disabling LP2 */
+ 	/delete-property/ nvidia,suspend-mode;
+ };
++
++/* Windows firmware may leave the PL310 prefetch control register at zero.
++ * Match the Tegra30 prefetch setting used by the Arch Surface RT project.
++ * Enable/disable remains owned by the existing Surface secure-monitor ops.
++ */
++&{/cache-controller@50043000} {
++	prefetch-data = <1>;
++	prefetch-instr = <1>;
++	arm,prefetch-offset = <7>;
++};
++
++/* PD4 is a GPIO output. Do not select a reserved peripheral function. */
++&{/pinmux@70000868/pinmux/wifi-power} {
++	/delete-property/ nvidia,function;
++};
++
++/* p215 combo firmware: the driver's low-level wake IRQ conflicts with
++ * the active-high PU5 line. Keep Wi-Fi wake disabled for this EFI trial.
++ */
++&{/mmc@78000400/wifi@1} {
++	/delete-property/ interrupt-parent;
++	/delete-property/ interrupts;
++};

@@ -1,0 +1,82 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: compare pre-disabled L2 with FLZ clear
+
+The delayed shutdown path still loses progress without full tracing.
+The stock idle handler flushes secure L1 before synchronizing and
+disabling L2; Cache Sync is not a dirty-line clean. Earlier pre-disable
+trials preceded the Surface no-FLZ startup fix.
+
+Add an optional pre-disable comparison after Linux's outer flush. Keep it
+off by default, allow changes only in deferred stage zero, and reject
+CPU0 entry if FLZ is set or the disable callback is absent. Existing
+physical rail-off guards remain. This is a diagnostic ordering test,
+not proof of secure dirty-line loss or a production fix.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -624,12 +624,52 @@
+ asmlinkage void tegra_surface_rt_idle_cpu0(void (*flush_outer)(void));
+ asmlinkage void tegra_surface_rt_cpu0_cache_mark(unsigned int phase);
+ 
++/* Compare the native pre-disable order only after FLZ has been kept off. */
++static bool srt_l2_pre_disable;
++
++static int srt_l2_pre_disable_set(const char *value,
++				  const struct kernel_param *kp)
++{
++	if (!srt_idle_ready || !srt_idle_defer || READ_ONCE(srt_entry_stage))
++		return -EBUSY;
++	return param_set_bool(value, kp);
++}
++
++static const struct kernel_param_ops srt_l2_pre_disable_ops = {
++	.set = srt_l2_pre_disable_set,
++	.get = param_get_bool,
++};
++module_param_cb(l2_pre_disable, &srt_l2_pre_disable_ops,
++		&srt_l2_pre_disable, 0600);
++MODULE_PARM_DESC(l2_pre_disable, "Diagnostic L2 disable before idle SMC; requires FLZ clear");
++
++static bool srt_l2_pre_disable_allowed(void)
++{
++#ifdef CONFIG_OUTER_CACHE
++	u32 actlr;
++#endif
++
++	if (!READ_ONCE(srt_l2_pre_disable))
++		return true;
++#ifdef CONFIG_OUTER_CACHE
++	if (!outer_cache.disable)
++		return false;
++	asm volatile("mrc p15, 0, %0, c1, c0, 1" : "=r" (actlr));
++	return !(actlr & BIT(3));
++#else
++	return false;
++#endif
++}
++
+ static void notrace srt_flush_outer(void)
+ {
+ #ifdef CONFIG_OUTER_CACHE
+ 	outer_flush_all();
+ 	tegra_surface_rt_cpu0_cache_mark(1);
+-	/* The idle SMC flushes secure L1 before taking ownership of L2. */
++	/* Other cores are parked and FLZ was checked before cache-off entry. */
++	if (READ_ONCE(srt_l2_pre_disable))
++		outer_cache.disable();
++	/* Otherwise the idle SMC takes ownership of the L2 shutdown. */
+ #endif
+ }
+ 
+@@ -651,6 +691,8 @@
+ 		return -EOPNOTSUPP;
+ 	if (!stage)
+ 		return -EAGAIN;
++	if (!cpu && !srt_l2_pre_disable_allowed())
++		return -EOPNOTSUPP;
+ 	if (stage == 5 || stage == 6) {
+ 		/* Diagnostic SMC checks never arm a mailbox or power gate. */
+ 		if (cpu != 1 || park)

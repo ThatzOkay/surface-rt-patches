@@ -1,0 +1,939 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: add experimental Surface RT EFI CPU idle
+
+Connect the stock monitor idle service to Linux CPU context saving and
+parking-mailbox resume, retaining the firmware reset vector. Stop CPU0
+L1 allocation and clean its dirty lines before flushing and disabling
+L2. Retain the outer-cache resume operation after abort or resume.
+
+Declare generic SMC operands read/write so every call reloads its
+arguments: firmware returns r0=0, which must not replace the next call's
+service ID.
+
+Default deep idle to off. cores permits secondary C7; on also permits
+coupled CC6. Validate retained EFI descriptors, visible parking
+templates and installed pointers. Check readable reset code, identifying
+an all-ones nonsecure view as unreadable rather than attesting secure
+instructions.
+
+Provide a probe-only mode and a defer option that starts deep states
+user-disabled. This permits per-CPU runtime diagnostics after userspace
+logging is durable. Log the first four entry and return attempts per CPU
+when deferred.
+
+The live read-only probe passed. A secondary C7 trial black-screened and
+lost SSH; deep idle remains unvalidated. Deferred diagnostics have been
+boot-tested with deep states disabled. A single CPU1 C7 test stalled
+before any post-enable trace was committed. Add bounded context, mailbox
+and CSR checks; deferred entry defaults to context-only until explicitly
+advanced through the root-only entry_stage parameter.
+
+Checked by cross-building the ARM32 EFI zImage and EFI/APX device trees,
+checking emitted SMC arguments, and comparing the APX DTB with a fresh
+baseline. Replayed the linked CPU0 finisher, real cache operations and
+firmware IRQ-abort path with modeled CP15/world switches/L2 completion.
+Replayed the copied reset payload through the linked Linux A9 CPU
+restore, stopping at cpu_init. Validated the four captured live parking
+templates against the recovered firmware.
+
+---
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -7505,6 +7505,45 @@
+ 			improve throughput, but will also increase the
+ 			amount of memory reserved for use by the client.
+ 
++	surface_rt_idle= [ARM]
++			Experimental CPU idle with the stock Surface RT EFI
++			monitor. off (default) keeps C7 and CC6 disabled;
++			probe checks the monitor/mailbox fingerprints without
++			entering idle; cores enables secondary C7 with CPU0
++			staying in C1; on enables C7 and coupled CC6. Both
++			require the firmware checks to pass.
++			Does not enable system suspend.
++			Format: { off | probe | cores | on }
++
++	surface_rt_idle_defer= [ARM]
++			With Surface RT EFI idle enabled, start C7 and CC6
++			disabled by the user. Enable a selected CPU state through
++			its cpuidle sysfs disable attribute after logging starts.
++			Also log the first four entry/return attempts per CPU.
++			Deferred entry starts at the context-only check below.
++			Format: { 0 | 1 }, default 0.
++
++	surface_rt_idle.entry_stage= [ARM]
++			Only affects deferred Surface RT EFI idle. 0 aborts
++			after context save, 1 after mailbox publication,
++			2 after CSR setup, 4 after HALT setup, and 3 permits
++			the full firmware entry. 5 checks the PM no-op SMC.
++			6 checks idle SMC abort with a pending wakeup SGI
++			and flow gating off; 8 repeats with flow/HALT setup.
++			7 is retired and rejects entry: wait without power
++			gating did not return on tested hardware.
++			9 permits full CPU1 power-gating with a delayed CPU0
++			wakeup IPI. 10 parks CPU1 in firmware and requests
++			one CPU0 hard-IRQ reset pulse to test physical reset
++			and Linux resume without power-gating. Both can hang.
++			5-6 and 8-10 are restricted to CPU1. Deep states stay
++			disabled until explicitly enabled through sysfs.
++			smc_checks, flow_snapshot and reset_checks report
++			completed calls, register readbacks and reset results.
++			Runtime control:
++			/sys/module/surface_rt_idle/parameters/entry_stage.
++			Format: integer 0-10, default 0.
++
+ 	suspend.pm_test_delay=
+ 			[SUSPEND]
+ 			Sets the number of seconds to remain in a suspend test
+--- a/arch/arm/mach-tegra/Makefile
++++ b/arch/arm/mach-tegra/Makefile
+@@ -10,6 +10,7 @@
+ obj-y					+= sleep-tegra30.o
+ obj-$(CONFIG_ARCH_TEGRA_2x_SOC)		+= pm-tegra20.o
+ obj-$(CONFIG_ARCH_TEGRA_3x_SOC)		+= pm-tegra30.o
++obj-$(CONFIG_ARCH_TEGRA_3x_SOC)		+= surface-rt-idle.o surface-rt-idle-sleep.o
+ obj-$(CONFIG_SMP)			+= platsmp.o
+ obj-$(CONFIG_HOTPLUG_CPU)               += hotplug.o
+ 
+--- a/arch/arm/mach-tegra/reset.c
++++ b/arch/arm/mach-tegra/reset.c
+@@ -13,6 +13,7 @@
+ #include <linux/firmware/trusted_foundations.h>
+ 
+ #include <soc/tegra/fuse.h>
++#include <soc/tegra/surface-rt-idle.h>
+ 
+ #include <asm/cacheflush.h>
+ #include <asm/firmware.h>
+@@ -66,6 +67,12 @@
+ 	memcpy_toio(iram_base, (void *)__tegra_cpu_reset_handler_start,
+ 			tegra_cpu_reset_handler_size);
+ 
++	/* Stock EFI owns the locked vector and resumes via parking mailboxes. */
++	if (tegra_surface_rt_efi()) {
++		is_enabled = true;
++		return;
++	}
++
+ 	err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
+ 	switch (err) {
+ 	case -ENOSYS:
+@@ -83,7 +90,7 @@
+ void __init tegra_cpu_reset_handler_init(void)
+ {
+ 	__tegra_cpu_reset_handler_data[TEGRA_RESET_TF_PRESENT] =
+-		trusted_foundations_registered();
++		trusted_foundations_registered() && !tegra_surface_rt_efi();
+ 
+ #ifdef CONFIG_SMP
+ 	__tegra_cpu_reset_handler_data[TEGRA_RESET_MASK_PRESENT] =
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -22,6 +22,7 @@
+ #include <soc/tegra/fuse.h>
+ #include <soc/tegra/pm.h>
+ #include <soc/tegra/pmc.h>
++#include <soc/tegra/surface-rt-idle.h>
+ 
+ #include <asm/cacheflush.h>
+ #include <asm/firmware.h>
+@@ -142,6 +143,10 @@
+ 	    WARN_ON(!tegra_cpu_rail_off_ready()))
+ 		return -EBUSY;
+ 
++	/* The EFI finisher stops L1 allocation before flushing/disabling L2. */
++	if (tegra_surface_rt_efi())
++		return tegra_surface_rt_idle_enter(0);
++
+ 	/*
+ 	 * L2 cache disabling using kernel API only allowed when all
+ 	 * secondary CPU's are offline. Cache have to be disabled with
+@@ -224,6 +229,10 @@
+ enum tegra_suspend_mode tegra_pm_validate_suspend_mode(
+ 				enum tegra_suspend_mode mode)
+ {
++	if (tegra_surface_rt_efi())
++		return tegra_surface_rt_cluster_idle_ready() ? TEGRA_SUSPEND_LP2 :
++						      TEGRA_SUSPEND_NONE;
++
+ 	/*
+ 	 * The Tegra devices support suspending to LP1 or lower currently.
+ 	 */
+@@ -406,6 +415,10 @@
+ void tegra_pm_init_suspend(void)
+ {
+ 	enum tegra_suspend_mode mode = tegra_pmc_get_suspend_mode();
++
++	/* EFI support here covers CPU idle, not system suspend-to-RAM. */
++	if (tegra_surface_rt_efi())
++		return;
+ 
+ 	if (mode == TEGRA_SUSPEND_NONE)
+ 		return;
+@@ -439,6 +452,9 @@
+ 
+ int tegra_pm_park_secondary_cpu(unsigned long cpu)
+ {
++	if (tegra_surface_rt_efi())
++		return tegra_surface_rt_idle_enter(1);
++
+ 	if (cpu > 0) {
+ 		tegra_disable_clean_inv_dcache(TEGRA_FLUSH_CACHE_LOUIS);
+ 
+--- /dev/null
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -0,0 +1,573 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Surface RT stock EFI monitor and parking-mailbox CPU idle. */
++
++#define pr_fmt(fmt) "surface-rt-idle: " fmt
++
++#include <linux/efi.h>
++#include <linux/firmware/trusted_foundations.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kstrtox.h>
++#include <linux/moduleparam.h>
++#include <linux/smp.h>
++
++#include <soc/tegra/surface-rt-idle.h>
++
++#ifdef CONFIG_PM_SLEEP
++#include <linux/crc32.h>
++#include <linux/irqflags.h>
++#include <linux/irqchip/arm-gic.h>
++#include <linux/hrtimer.h>
++#include <linux/irq_work.h>
++#include <linux/unaligned.h>
++
++#include <asm/barrier.h>
++#include <asm/idmap.h>
++#include <asm/outercache.h>
++#include <asm/ptrace.h>
++#include <asm/smp.h>
++#include <asm/smp_scu.h>
++#include <asm/smp_plat.h>
++#include <asm/suspend.h>
++
++#include <soc/tegra/flowctrl.h>
++#include <soc/tegra/fuse.h>
++#include <soc/tegra/irq.h>
++
++#include "iomap.h"
++
++#define SRT_CPU_COUNT		4
++#define SRT_PARKING_BASE		0x82001000
++#define SRT_PARKING_STRIDE	0x1000
++#define SRT_TEMPLATE_OFFSET	0x800
++#define SRT_TEMPLATE_SIZE	0x32c
++#define SRT_TEMPLATE_CRC		0x814ad270
++#define SRT_PM_HANDLER		0x801102d8
++#define SRT_EVP_VECTOR		0x81fdf0a8
++#define SRT_RESET_BASE		0x81fdf000
++#define SRT_RESET_SIZE		0x47c
++#define SRT_RESET_CRC		0x85e052eb
++#define SRT_PMC_SIGNATURE		0x0255aaaa
++
++/* The two pointers are initialized or patched after the template is copied. */
++#define SRT_TEMPLATE_PM_PTR	0x1c
++#define SRT_TEMPLATE_SMC_PTR	0x80
++#define SRT_PRIMARY_SMC_RETURN	0x80110dec
++
++static void __iomem *srt_mailboxes[SRT_CPU_COUNT];
++static bool srt_mailbox_armed[SRT_CPU_COUNT];
++static bool srt_idle_ready;
++static bool srt_idle_defer;
++/* Deferred boots stop before hardware entry until explicitly advanced. */
++static unsigned int srt_entry_stage;
++module_param_named(entry_stage, srt_entry_stage, uint, 0600);
++MODULE_PARM_DESC(entry_stage, "0=context 1=mailbox 2=CSR 3=SMC 4=HALT");
++static unsigned long srt_smc_checks[4];
++module_param_array_named(smc_checks, srt_smc_checks, ulong, NULL, 0400);
++MODULE_PARM_DESC(smc_checks, "Completed no-op, IRQ, WFE and flow IRQ SMC checks");
++static struct hrtimer srt_wake_timer;
++static atomic_t srt_wake_pending = ATOMIC_INIT(0);
++static unsigned long srt_wfe_checks[3];
++module_param_array_named(wfe_checks, srt_wfe_checks, ulong, NULL, 0400);
++MODULE_PARM_DESC(wfe_checks, "Wake timer fires, SCU-off observations, matched returns");
++static u32 srt_flow_snapshot[8];
++module_param_array_named(flow_snapshot, srt_flow_snapshot, uint, NULL, 0400);
++MODULE_PARM_DESC(flow_snapshot, "Per-CPU CSR/HALT readbacks before firmware entry");
++static u32 srt_reset_checks[5];
++static bool srt_reset_test_inflight;
++static bool srt_reset_callback_ready;
++static atomic_t srt_reset_job_pending = ATOMIC_INIT(0);
++module_param_array_named(reset_checks, srt_reset_checks, uint, NULL, 0400);
++MODULE_PARM_DESC(reset_checks, "CPU1 reset attempts, asserted/released state, resumes, failures");
++static unsigned int srt_debug_entries[SRT_CPU_COUNT];
++static enum { SRT_IDLE_OFF, SRT_IDLE_PROBE, SRT_IDLE_CORES, SRT_IDLE_ON }
++	srt_idle_request;
++
++static int __init srt_idle_setup(char *arg)
++{
++	if (!strcmp(arg, "probe")) {
++		srt_idle_request = SRT_IDLE_PROBE;
++	} else if (!strcmp(arg, "cores")) {
++		srt_idle_request = SRT_IDLE_CORES;
++	} else if (!strcmp(arg, "on")) {
++		srt_idle_request = SRT_IDLE_ON;
++	} else if (!strcmp(arg, "off")) {
++		srt_idle_request = SRT_IDLE_OFF;
++	} else {
++		srt_idle_request = SRT_IDLE_OFF;
++		pr_err("expected surface_rt_idle=off, probe, cores or on\n");
++	}
++	return 1;
++}
++__setup("surface_rt_idle=", srt_idle_setup);
++
++static int __init srt_idle_defer_setup(char *arg)
++{
++	if (kstrtobool(arg, &srt_idle_defer)) {
++		srt_idle_defer = true;
++		pr_err("invalid defer value; deep states will start disabled\n");
++	}
++	return 1;
++}
++__setup("surface_rt_idle_defer=", srt_idle_defer_setup);
++
++bool tegra_surface_rt_idle_deferred(void)
++{
++	return srt_idle_defer;
++}
++
++bool tegra_surface_rt_idle_ready(void)
++{
++	return srt_idle_ready;
++}
++
++bool tegra_surface_rt_cluster_idle_ready(void)
++{
++	return srt_idle_ready && srt_idle_request == SRT_IDLE_ON;
++}
++
++/* Called both after physical resume and after an aborted suspend finisher. */
++void tegra_surface_rt_idle_complete(void)
++{
++	unsigned int cpu = cpu_logical_map(smp_processor_id());
++
++	if (!srt_idle_ready || cpu >= SRT_CPU_COUNT || !srt_mailbox_armed[cpu])
++		return;
++
++	flowctrl_cpu_suspend_exit(cpu);
++	flowctrl_write_cpu_halt(cpu, 0);
++	if (cpu == 1 && srt_reset_test_inflight) {
++		if (!readl(srt_mailboxes[cpu] + 8))
++			WRITE_ONCE(srt_reset_checks[3], READ_ONCE(srt_reset_checks[3]) + 1);
++		srt_reset_test_inflight = false;
++	}
++	writel(0, srt_mailboxes[cpu] + 8);
++	srt_mailbox_armed[cpu] = false;
++}
++
++static u32 srt_monitor_idle(u32 enter, bool park)
++{
++	register u32 r0 asm("r0") = 5;
++	register u32 r1 asm("r1") = enter;
++	register u32 r2 asm("r2") = 2;
++	register u32 r3 asm("r3") = !!park;
++
++	/* Firmware preserves r1-r11 and SCR on its interrupt-abort return. */
++	asm volatile(".arch_extension sec\n\t"
++		     "smc #0"
++		     : "+r" (r0), "+r" (r1), "+r" (r2), "+r" (r3)
++		     : : "r12", "lr", "cc", "memory");
++	return r0;
++}
++
++static bool srt_self_wakeup_pending(void)
++{
++	u32 pending;
++
++	arch_send_wakeup_ipi_mask(cpumask_of(smp_processor_id()));
++	dsb(sy);
++	pending = readl(IO_ADDRESS(TEGRA_ARM_PERIF_BASE + 0x100) +
++			GIC_CPU_HIGHPRI) & GICC_IAR_INT_ID_MASK;
++	return tegra_pending_sgi() && pending < 16;
++}
++
++static enum hrtimer_restart srt_send_delayed_wakeup(struct hrtimer *timer)
++{
++	u8 power = readb(IO_ADDRESS(TEGRA_ARM_PERIF_BASE + 8 + 1));
++
++	WRITE_ONCE(srt_wfe_checks[0], READ_ONCE(srt_wfe_checks[0]) + 1);
++	if ((power & 3) == SCU_PM_POWEROFF)
++		WRITE_ONCE(srt_wfe_checks[1], READ_ONCE(srt_wfe_checks[1]) + 1);
++	/* Publish the SCU observation before waking CPU1 to count its return. */
++	smp_wmb();
++	arch_send_wakeup_ipi_mask(cpumask_of(1));
++	dsb(sy);
++	atomic_set(&srt_wake_pending, 0);
++	return HRTIMER_NORESTART;
++}
++
++static void srt_start_wake_timer(void *unused)
++{
++	hrtimer_start(&srt_wake_timer, ms_to_ktime(20), HRTIMER_MODE_REL_PINNED);
++}
++
++static int srt_schedule_wakeup(void)
++{
++	int err;
++
++	if (atomic_cmpxchg(&srt_wake_pending, 0, 1))
++		return -EAGAIN;
++	err = smp_call_function_single(0, srt_start_wake_timer, NULL, 0);
++	if (err)
++		atomic_set(&srt_wake_pending, 0);
++	return err;
++}
++
++/* The core must be released before any call, logging or scheduling point. */
++static noinline void srt_cpu1_reset_pulse(void __iomem *car, u32 *asserted)
++{
++	unsigned int count;
++
++	writel_relaxed(0x2222, car + 0x340);
++	dsb(sy);
++	for (count = 0; count < 100000; count++) {
++		if (readl_relaxed(car + 0x470) & BIT(1))
++			break;
++		cpu_relax();
++	}
++	WRITE_ONCE(*asserted, readl_relaxed(car + 0x470));
++	writel_relaxed(BIT(9), car + 0x34c);
++	dsb(sy);
++	writel_relaxed(0x2222, car + 0x344);
++	dsb(sy);
++}
++
++static void srt_reset_cpu1_work(struct irq_work *work)
++{
++	void __iomem *car = IO_ADDRESS(TEGRA_CLK_RESET_BASE);
++	unsigned long flags;
++	unsigned int count;
++
++	if (WARN_ON_ONCE(smp_processor_id() || !irqs_disabled()))
++		goto done;
++	raw_local_save_flags(flags);
++	local_fiq_disable();
++	if (!READ_ONCE(srt_reset_test_inflight))
++		goto restore;
++	/* CPU1 must see CPU0 committed to the reset before parking forever. */
++	smp_store_release(&srt_reset_callback_ready, true);
++	/* CPU1 uses the unconditional firmware park, so it cannot abort here. */
++	for (count = 0; count < 1000000; count++) {
++		if (!READ_ONCE(srt_reset_test_inflight))
++			goto restore;
++		if ((readb_relaxed(IO_ADDRESS(TEGRA_ARM_PERIF_BASE + 9)) & 3) ==
++		    SCU_PM_POWEROFF)
++			break;
++		cpu_relax();
++	}
++	if (count == 1000000 || !READ_ONCE(srt_mailbox_armed[1]) ||
++	    !READ_ONCE(srt_reset_test_inflight) ||
++	    readl(srt_mailboxes[1] + 8) != virt_to_idmap(cpu_resume_arm) ||
++	    (readl(car + 0x470) & BIT(1))) {
++		WRITE_ONCE(srt_reset_checks[4], READ_ONCE(srt_reset_checks[4]) + 1);
++		goto restore;
++	}
++	WRITE_ONCE(srt_reset_checks[0], READ_ONCE(srt_reset_checks[0]) + 1);
++	srt_cpu1_reset_pulse(car, &srt_reset_checks[1]);
++	WRITE_ONCE(srt_reset_checks[2], readl(car + 0x470));
++restore:
++	if (!(flags & PSR_F_BIT))
++		local_fiq_enable();
++done:
++	atomic_set(&srt_reset_job_pending, 0);
++}
++
++static struct irq_work srt_reset_work = IRQ_WORK_INIT_HARD(srt_reset_cpu1_work);
++
++asmlinkage void tegra_surface_rt_idle_cpu0(void (*disable_outer)(void));
++
++static void notrace srt_flush_disable_outer(void)
++{
++#ifdef CONFIG_OUTER_CACHE
++	outer_flush_all();
++	outer_cache.disable();
++#endif
++}
++
++int tegra_surface_rt_idle_enter(unsigned long park)
++{
++	unsigned int cpu = cpu_logical_map(smp_processor_id());
++	void __iomem *mailbox;
++	u32 halt, csr, halt_offset, observed;
++	unsigned int stage = srt_idle_defer ? READ_ONCE(srt_entry_stage) : 3;
++	bool debug;
++
++	if (!srt_idle_ready || cpu >= SRT_CPU_COUNT ||
++	    WARN_ON_ONCE(!irqs_disabled()) || (park && !cpu) ||
++	    (!cpu && !tegra_surface_rt_cluster_idle_ready()))
++		return -EOPNOTSUPP;
++	if (stage > 10)
++		return -EINVAL;
++	if (stage == 7)
++		return -EOPNOTSUPP;
++	if (!stage)
++		return -EAGAIN;
++	if (stage == 5 || stage == 6) {
++		/* Diagnostic SMC checks never arm a mailbox or power gate. */
++		if (cpu != 1 || park)
++			return -EOPNOTSUPP;
++		flowctrl_cpu_suspend_exit(cpu);
++		flowctrl_write_cpu_halt(cpu, 0);
++		if (flowctrl_read_cpu_csr(cpu) & FLOW_CTRL_CSR_ENABLE)
++			return -EBUSY;
++		if (stage == 6 && !srt_self_wakeup_pending())
++			return -EAGAIN;
++		if (srt_monitor_idle(stage != 5, false))
++			return -EIO;
++		WRITE_ONCE(srt_smc_checks[stage - 5],
++			   READ_ONCE(srt_smc_checks[stage - 5]) + 1);
++		return -EAGAIN;
++	}
++	if (stage >= 8 && (cpu != 1 || park))
++		return -EOPNOTSUPP;
++	if (stage == 9) {
++		int err = srt_schedule_wakeup();
++
++		if (err)
++			return err;
++	}
++
++	debug = srt_idle_defer && stage == 3 && srt_debug_entries[cpu]++ < 4;
++	mailbox = srt_mailboxes[cpu];
++	if (srt_mailbox_armed[cpu] || readl(mailbox + 8))
++		return -EBUSY;
++
++	/* cpu_suspend has saved the Linux resume context before calling us. */
++	writel_relaxed(0, mailbox + 12);
++	writel_relaxed(virt_to_idmap(cpu_resume_arm), mailbox + 8);
++	writel(cpu, mailbox);
++	srt_mailbox_armed[cpu] = true;
++	dsb(sy);
++	if (stage == 1)
++		return -EAGAIN;
++	if (stage == 10) {
++		unsigned int count;
++		bool reset_ready = false;
++
++		if (READ_ONCE(srt_reset_checks[0]))
++			return -EAGAIN;
++		flowctrl_cpu_suspend_exit(cpu);
++		flowctrl_write_cpu_halt(cpu, 0);
++		if ((flowctrl_read_cpu_csr(cpu) & FLOW_CTRL_CSR_ENABLE) ||
++		    (readb(IO_ADDRESS(TEGRA_ARM_PERIF_BASE + 9)) & 3) ||
++		    !(readl(IO_ADDRESS(TEGRA_PMC_BASE + 0x38)) & BIT(9)))
++			return -EOPNOTSUPP;
++		if (atomic_cmpxchg(&srt_reset_job_pending, 0, 1))
++			return -EAGAIN;
++		WRITE_ONCE(srt_reset_test_inflight, true);
++		WRITE_ONCE(srt_reset_callback_ready, false);
++		if (!irq_work_queue_on(&srt_reset_work, 0)) {
++			WRITE_ONCE(srt_reset_test_inflight, false);
++			atomic_set(&srt_reset_job_pending, 0);
++			return -EAGAIN;
++		}
++		for (count = 0; count < 1000000; count++) {
++			/* Pairs with CPU0's release before the firmware park. */
++			reset_ready = smp_load_acquire(&srt_reset_callback_ready);
++			if (reset_ready)
++				break;
++			if (tegra_pending_sgi())
++				break;
++			cpu_relax();
++		}
++		if (!reset_ready) {
++			WRITE_ONCE(srt_reset_test_inflight, false);
++			return -EAGAIN;
++		}
++		srt_monitor_idle(1, true);
++		return -EINTR;
++	}
++
++	/* Keep Linux's IRQ wakeup for C7, and explicit unparking for CC6. */
++	if (cpu) {
++		csr = FLOW_CTRL_CSR_ENABLE |
++			(TEGRA20_FLOW_CTRL_CSR_WFE_CPU0 << cpu);
++		flowctrl_write_cpu_csr(cpu, FLOW_CTRL_CSR_INTR_FLAG |
++			FLOW_CTRL_CSR_EVENT_FLAG | FLOW_CTRL_CSR_ENABLE |
++			(TEGRA20_FLOW_CTRL_CSR_WFE_CPU0 << cpu));
++		observed = flowctrl_read_cpu_csr(cpu);
++		WRITE_ONCE(srt_flow_snapshot[cpu * 2], observed);
++		if ((observed & (FLOW_CTRL_CSR_ENABLE |
++				 TEGRA30_FLOW_CTRL_CSR_WFE_BITMAP |
++				 TEGRA30_FLOW_CTRL_CSR_WFI_BITMAP)) != csr)
++			return -EIO;
++		halt = park ? FLOW_CTRL_WAITEVENT : FLOW_CTRL_WAIT_FOR_INTERRUPT;
++	} else {
++		halt = FLOW_CTRL_WAIT_FOR_INTERRUPT |
++		       FLOW_CTRL_HALT_CPU_IRQ | FLOW_CTRL_HALT_CPU_FIQ;
++	}
++	if (stage == 2)
++		return -EAGAIN;
++	flowctrl_write_cpu_halt(cpu, halt);
++	dsb(sy);
++	halt_offset = cpu ? FLOW_CTRL_HALT_CPU1_EVENTS + (cpu - 1) * 8 :
++			    FLOW_CTRL_HALT_CPU0_EVENTS;
++	observed = readl(IO_ADDRESS(TEGRA_FLOW_CTRL_BASE) + halt_offset);
++	WRITE_ONCE(srt_flow_snapshot[cpu * 2 + 1], observed);
++	if ((observed & GENMASK(31, 29)) != (halt & GENMASK(31, 29)))
++		return -EAGAIN;
++	if (stage == 4)
++		return -EAGAIN;
++	if (stage == 8) {
++		if (!srt_self_wakeup_pending())
++			return -EAGAIN;
++		if (srt_monitor_idle(1, false))
++			return -EIO;
++		WRITE_ONCE(srt_smc_checks[3], READ_ONCE(srt_smc_checks[3]) + 1);
++		return -EAGAIN;
++	}
++
++	if (debug)
++		pr_info("CPU%u before SMC: entry=%08x CSR=%08x halt=%08x park=%lu\n",
++			cpu, readl(mailbox + 8), flowctrl_read_cpu_csr(cpu),
++			halt, park);
++	if (cpu)
++		srt_monitor_idle(1, park);
++	else
++		tegra_surface_rt_idle_cpu0(srt_flush_disable_outer);
++	if (debug)
++		pr_info("CPU%u SMC returned without reset\n", cpu);
++	return -EINTR;
++}
++
++static bool __init srt_firmware_page_retained(u32 base)
++{
++	efi_memory_desc_t md;
++	int err;
++
++	err = efi_mem_desc_lookup(base, &md);
++	if (err) {
++		pr_err("firmware page=%08x absent from EFI map (%d)\n", base, err);
++		return false;
++	}
++	pr_info("firmware page=%08x EFI type=%u attr=%llx\n",
++		base, md.type, md.attribute);
++	if (efi_mem_desc_end(&md) < (u64)base + EFI_PAGE_SIZE)
++		return false;
++
++	/* ARM EFI keeps ACPI reclaim memory reserved for kexec as well. */
++	switch (md.type) {
++	case EFI_RESERVED_TYPE:
++	case EFI_RUNTIME_SERVICES_CODE:
++	case EFI_RUNTIME_SERVICES_DATA:
++	case EFI_ACPI_RECLAIM_MEMORY:
++	case EFI_ACPI_MEMORY_NVS:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static int __init srt_idle_init(void)
++{
++	u8 template[SRT_RESET_SIZE];
++	void __iomem *reset;
++	struct device_node *node;
++	u32 vector, ctrl, signature;
++	unsigned int cpu;
++	bool surface_ops, retained;
++	int err = -ENODEV;
++
++	if (!tegra_surface_rt_efi())
++		return 0;
++	hrtimer_setup(&srt_wake_timer, srt_send_delayed_wakeup, CLOCK_MONOTONIC,
++		      HRTIMER_MODE_REL_PINNED);
++	if (srt_idle_request == SRT_IDLE_OFF) {
++		pr_info("deep idle disabled; probe does not enter idle\n");
++		return 0;
++	}
++	if (!efi_enabled(EFI_BOOT) || tegra_get_chip_id() != TEGRA30 ||
++	    !IS_ENABLED(CONFIG_CRC32) || !trusted_foundations_registered())
++		goto fail;
++
++	node = of_find_compatible_node(NULL, NULL, "tlm,trusted-foundations");
++	surface_ops = node &&
++		of_property_read_bool(node, "tlm,microsoft-surface-rt");
++	of_node_put(node);
++	if (!surface_ops)
++		goto fail;
++
++#ifdef CONFIG_OUTER_CACHE
++	if (!outer_cache.flush_all || !outer_cache.disable || !outer_cache.resume)
++		goto fail;
++#else
++	goto fail;
++#endif
++
++	vector = readl(IO_ADDRESS(TEGRA_EXCEPTION_VECTORS_BASE + 0x100));
++	ctrl = readl(IO_ADDRESS(TEGRA_SB_BASE));
++	signature = readl(IO_ADDRESS(TEGRA_PMC_BASE + 0x54));
++	pr_info("EVP=%08x SB_CTRL=%08x PMC signature=%08x\n",
++		vector, ctrl, signature);
++	if (vector != SRT_EVP_VECTOR || !(ctrl & BIT(1)) ||
++	    signature != SRT_PMC_SIGNATURE)
++		goto fail;
++
++	retained = srt_firmware_page_retained(0x80000000);
++	retained &= srt_firmware_page_retained(SRT_PM_HANDLER & ~0xfffU);
++	retained &= srt_firmware_page_retained(SRT_RESET_BASE);
++	for (cpu = 0; cpu < SRT_CPU_COUNT; cpu++)
++		retained &= srt_firmware_page_retained(SRT_PARKING_BASE +
++						 cpu * SRT_PARKING_STRIDE);
++	if (!retained)
++		goto fail;
++
++	reset = ioremap(SRT_RESET_BASE, EFI_PAGE_SIZE);
++	if (!reset) {
++		err = -ENOMEM;
++		goto fail;
++	}
++	memcpy_fromio(template, reset, SRT_RESET_SIZE);
++	iounmap(reset);
++	signature = crc32_le(~0U, template, SRT_RESET_SIZE);
++	pr_info("reset payload=%08x CRC=%08x\n", SRT_RESET_BASE, signature);
++	if (signature != SRT_RESET_CRC) {
++		if (memchr_inv(template, 0xff, SRT_RESET_SIZE))
++			goto fail;
++		/* Secure RAM reads are masked; validate the visible ABI below. */
++		pr_info("reset code unreadable from nonsecure Linux; checking mailbox ABI\n");
++	}
++
++	for_each_possible_cpu(cpu) {
++		if (cpu_logical_map(cpu) >= SRT_CPU_COUNT)
++			goto fail;
++	}
++	for (cpu = 0; cpu < SRT_CPU_COUNT; cpu++) {
++		void __iomem *page;
++		u32 crc, handler, smc_entry, page_phys;
++
++		page_phys = SRT_PARKING_BASE + cpu * SRT_PARKING_STRIDE;
++		page = ioremap(page_phys, SRT_PARKING_STRIDE);
++		if (!page) {
++			err = -ENOMEM;
++			goto fail;
++		}
++		srt_mailboxes[cpu] = page;
++		memcpy_fromio(template, page + SRT_TEMPLATE_OFFSET,
++			      SRT_TEMPLATE_SIZE);
++		handler = get_unaligned_le32(template + SRT_TEMPLATE_PM_PTR);
++		smc_entry = get_unaligned_le32(template + SRT_TEMPLATE_SMC_PTR);
++		memset(template + SRT_TEMPLATE_PM_PTR, 0, sizeof(u32));
++		memset(template + SRT_TEMPLATE_SMC_PTR, 0, sizeof(u32));
++		crc = crc32_le(~0U, template, SRT_TEMPLATE_SIZE);
++		pr_info("CPU%u mailbox=%08x handler=%08x SMC=%08x template=%08x\n",
++			cpu, page_phys, handler, smc_entry, crc);
++		if (handler != SRT_PM_HANDLER || crc != SRT_TEMPLATE_CRC ||
++		    (smc_entry != page_phys + SRT_TEMPLATE_OFFSET + 0x20 &&
++		     (cpu || smc_entry != SRT_PRIMARY_SMC_RETURN)) ||
++		    readl(page + 8))
++			goto fail;
++	}
++	if (srt_idle_request == SRT_IDLE_PROBE) {
++		pr_info("mailbox ABI matches; probe only, deep idle remains disabled\n");
++		goto unmap;
++	}
++	srt_idle_ready = true;
++	if (srt_idle_request == SRT_IDLE_CORES)
++		pr_info("experimental secondary C7 available; CPU0 stays in C1\n");
++	else
++		pr_info("experimental C7/CC6 idle available\n");
++	return 0;
++
++fail:
++	pr_err("firmware validation failed (%d); deep idle disabled\n", err);
++unmap:
++	for (cpu = 0; cpu < SRT_CPU_COUNT; cpu++) {
++		if (srt_mailboxes[cpu])
++			iounmap(srt_mailboxes[cpu]);
++		srt_mailboxes[cpu] = NULL;
++	}
++	return 0;
++}
++arch_initcall(srt_idle_init);
++#endif
+--- a/drivers/cpuidle/cpuidle-tegra.c
++++ b/drivers/cpuidle/cpuidle-tegra.c
+@@ -32,6 +32,7 @@
+ #include <soc/tegra/irq.h>
+ #include <soc/tegra/pm.h>
+ #include <soc/tegra/pmc.h>
++#include <soc/tegra/surface-rt-idle.h>
+ 
+ #include <asm/cpuidle.h>
+ #include <asm/firmware.h>
+@@ -123,12 +124,26 @@
+ 		tegra_cpuidle_unpark_secondary_cpus();
+ 	}
+ 
++	if (tegra_surface_rt_efi())
++		tegra_surface_rt_idle_complete();
++
+ 	return ret;
+ }
+ 
+ static int tegra_cpuidle_c7_enter(void)
+ {
++	static unsigned int debug_returns[4];
++	unsigned int cpu = cpu_logical_map(smp_processor_id());
+ 	int err;
++
++	if (tegra_surface_rt_efi()) {
++		err = cpu_suspend(0, tegra_surface_rt_idle_enter);
++		if (tegra_surface_rt_idle_deferred() && cpu < 4 &&
++		    debug_returns[cpu]++ < 4)
++			pr_info("CPU%u cpu_suspend returned rc=%d\n", cpu, err);
++		tegra_surface_rt_idle_complete();
++		return err;
++	}
+ 
+ 	err = call_firmware_op(prepare_idle, TF_PM_MODE_LP2_NOFLUSH_L2);
+ 	if (err && err != -ENOSYS)
+@@ -218,7 +233,8 @@
+ 		return index;
+ 
+ 	/* put CPU0 into C1 if C7 is requested and secondaries are online */
+-	if (!IS_ENABLED(CONFIG_PM_SLEEP) || num_online_cpus() > 1)
++	if (!IS_ENABLED(CONFIG_PM_SLEEP) || num_online_cpus() > 1 ||
++	    (tegra_surface_rt_efi() && !tegra_surface_rt_cluster_idle_ready()))
+ 		index = TEGRA_C1;
+ 	else
+ 		index = TEGRA_CC6;
+@@ -356,6 +372,17 @@
+ 	if (tegra_pmc_get_suspend_mode() < TEGRA_SUSPEND_LP2)
+ 		tegra_cpuidle_disable_state(TEGRA_CC6);
+ 
++	if (tegra_surface_rt_efi() && !tegra_surface_rt_idle_ready()) {
++		tegra_cpuidle_disable_state(TEGRA_C7);
++		tegra_cpuidle_disable_state(TEGRA_CC6);
++	}
++
++	if (tegra_surface_rt_efi() && tegra_surface_rt_idle_deferred()) {
++		tegra_idle_driver.states[TEGRA_C7].flags |= CPUIDLE_FLAG_OFF;
++		tegra_idle_driver.states[TEGRA_CC6].flags |= CPUIDLE_FLAG_OFF;
++		pr_info("deep states start disabled; enable individual CPUs via sysfs\n");
++	}
++
+ 	/*
+ 	 * Required suspend-resume functionality, which is provided by the
+ 	 * Tegra-arch core and PMC driver, is unavailable if PM-sleep option
+--- /dev/null
++++ b/include/soc/tegra/surface-rt-idle.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __SOC_TEGRA_SURFACE_RT_IDLE_H__
++#define __SOC_TEGRA_SURFACE_RT_IDLE_H__
++
++#include <linux/errno.h>
++#include <linux/of.h>
++
++static inline bool tegra_surface_rt_efi(void)
++{
++	return of_machine_is_compatible("microsoft,surface-rt-efi");
++}
++
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++bool tegra_surface_rt_idle_ready(void);
++bool tegra_surface_rt_idle_deferred(void);
++bool tegra_surface_rt_cluster_idle_ready(void);
++int tegra_surface_rt_idle_enter(unsigned long park);
++void tegra_surface_rt_idle_complete(void);
++#else
++static inline bool tegra_surface_rt_idle_ready(void)
++{
++	return false;
++}
++
++static inline bool tegra_surface_rt_idle_deferred(void)
++{
++	return false;
++}
++
++static inline bool tegra_surface_rt_cluster_idle_ready(void)
++{
++	return false;
++}
++
++static inline int tegra_surface_rt_idle_enter(unsigned long park)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void tegra_surface_rt_idle_complete(void)
++{
++}
++#endif
++
++#endif
+--- a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt-efi.dts
++++ b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt-efi.dts
+@@ -22,8 +22,8 @@
+ };
+ 
+ &tegra_pmc {
+-	/* CPU Idle does not work yet, disabling LP2 */
+-	/delete-property/ nvidia,suspend-mode;
++	/* CPU idle is gated separately; retain the board's LP2 timings. */
++	nvidia,suspend-mode = <2>;
+ };
+ 
+ /* Windows firmware may leave the PL310 prefetch control register at zero.
+--- /dev/null
++++ b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* CPU0 cache handoff to the stock Surface RT EFI monitor. */
++#include <linux/linkage.h>
++#include <asm/assembler.h>
++#include <asm/cp15.h>
++
++.arch armv7-a
++.arch_extension sec
++
++#ifdef CONFIG_PM_SLEEP
++/*
++ * r0: flush/disable outer-cache callback, called with MMU on and D-cache off.
++ * Only CPU0 may call this, after all other cores have stopped allocating.
++ * Restore the original normal-world SCTLR if firmware aborts for an IRQ.
++ * A physical resume instead uses the mailbox's cpu_resume_arm entry.
++ */
++ENTRY(tegra_surface_rt_idle_cpu0)
++	stmfd	sp!, {r4-r12, lr}
++	mov	r7, r0
++	mrc	p15, 0, r8, c1, c0, 0
++	dmb
++	bic	r0, r8, #CR_C
++	mcr	p15, 0, r0, c1, c0, 0
++	isb
++	bl	v7_flush_dcache_all
++	dsb
++	blx	r7
++	dsb
++	mov	r0, #5
++	mov	r1, #1
++	mov	r2, #2
++	mov	r3, #0
++	smc	#0
++	mcr	p15, 0, r8, c1, c0, 0
++	isb
++	ldmfd	sp!, {r4-r12, pc}
++ENDPROC(tegra_surface_rt_idle_cpu0)
++#endif
+--- a/drivers/firmware/trusted_foundations.c
++++ b/drivers/firmware/trusted_foundations.c
+@@ -56,9 +56,9 @@
+ 		"mov	r4, #0\n\t"
+ 		"smc	#0\n\t"
+ 		"ldmfd	sp!, {r4 - r11}\n\t"
++		: "+r" (r0), "+r" (r1), "+r" (r2)
+ 		:
+-		: "r" (r0), "r" (r1), "r" (r2)
+-		: "memory", "r3", "r12", "lr");
++		: "memory", "r3", "r12", "lr", "cc");
+ }
+ 
+ static int tf_set_cpu_boot_addr(int cpu, unsigned long boot_addr)

@@ -1,0 +1,64 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: separate C screen writes from physical tracing
+
+The traced build passed 320 bounded cluster returns, while unarmed tests
+lost responsiveness without a confirmed first return. Add a root-only
+switch to omit C-side screen writes while retaining counters, framebuffer
+pinning and the physical/cache-off trace setup. Preserve the existing
+behavior by default. This is a diagnostic split, not an idle fix.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -94,6 +94,9 @@
+ 
+ /* Temporary diagnostic: direct WC framebuffer stores, never console calls. */
+ static bool srt_screen_enabled;
++static bool srt_screen_c_writes = true;
++module_param_named(screen_c_writes, srt_screen_c_writes, bool, 0600);
++MODULE_PARM_DESC(screen_c_writes, "Enable C-side screen writes; physical trace unchanged");
+ static u32 __iomem *srt_screen;
+ static unsigned int srt_screen_stride;
+ static unsigned int srt_screen_checks[8];
+@@ -124,7 +127,8 @@
+ static void srt_screen_mark(unsigned int cell, u32 color)
+ {
+ 	/* Acquire the framebuffer mapping published by the root-only setter. */
+-	if (!smp_load_acquire(&srt_screen_enabled))
++	if (!READ_ONCE(srt_screen_c_writes) ||
++	    !smp_load_acquire(&srt_screen_enabled))
+ 		return;
+ 	srt_screen_paint(cell, color);
+ 	WRITE_ONCE(srt_screen_checks[cell], 1);
+@@ -229,7 +233,8 @@
+ 	count = READ_ONCE(*counter) + 1;
+ 	WRITE_ONCE(*counter, count);
+ 	/* Acquire the pinned WC mapping before painting each CPU's own cell. */
+-	if (!smp_load_acquire(&srt_screen_enabled))
++	if (!READ_ONCE(srt_screen_c_writes) ||
++	    !smp_load_acquire(&srt_screen_enabled))
+ 		return;
+ 
+ 	if (!(READ_ONCE(srt_cluster_cpu_seen[cpu]) & bit)) {
+@@ -256,7 +261,8 @@
+ 		return;
+ 	WRITE_ONCE(srt_cluster_cpu_stage[cpu], stage);
+ 	/* Acquire the WC mapping pinned by the explicit diagnostic setter. */
+-	if (!smp_load_acquire(&srt_screen_enabled))
++	if (!READ_ONCE(srt_screen_c_writes) ||
++	    !smp_load_acquire(&srt_screen_enabled))
+ 		return;
+ 	if (!srt_cluster_stage_seen[cpu]) {
+ 		for (y = 384; y < 416; y++)
+@@ -289,7 +295,8 @@
+ 	    phase >= ARRAY_SIZE(colors))
+ 		return;
+ 	/* Acquire the framebuffer mapping published by the root setter. */
+-	if (!smp_load_acquire(&srt_screen_enabled) ||
++	if (!READ_ONCE(srt_screen_c_writes) ||
++	    !smp_load_acquire(&srt_screen_enabled) ||
+ 	    (READ_ONCE(srt_cluster_seen) & BIT(phase)))
+ 		return;
+ 	srt_screen_mark(cells[phase], colors[phase]);

@@ -1,0 +1,135 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: trace Surface cluster idle handoff on screen
+
+The first forced CC6 trial did not return. Add optional CPU0 screen
+checkpoints around the driver barrier, secondary parking, PMC setup,
+CPU0 cache handoff, context return, L2 resume and secondary unpark.
+Paint each phase once to limit perturbation. Return checkpoints require
+a successful cpu_suspend result. The root-only screen arm remains
+required. No new framebuffer calls occur inside the CPU0 cache-off
+assembly or reset-held interval.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -125,6 +125,21 @@
+ 		return;
+ 	srt_screen_paint(cell, color);
+ 	WRITE_ONCE(srt_screen_checks[cell], 1);
++}
++
++void tegra_surface_rt_cluster_mark(unsigned int phase)
++{
++	static const u32 colors[] = {
++		0xffff00, 0x0000ff, 0x00ff00, 0xff00ff,
++		0x00ffff, 0xffffff, 0x0080ff, 0x00ff00,
++	};
++
++	if (srt_idle_request != SRT_IDLE_ON || smp_processor_id() ||
++	    phase >= ARRAY_SIZE(colors))
++		return;
++	if (READ_ONCE(srt_screen_checks[phase]))
++		return;
++	srt_screen_mark(phase, colors[phase]);
+ }
+ 
+ static int srt_screen_set(const char *value, const struct kernel_param *param)
+@@ -569,10 +584,12 @@
+ 		pr_info("CPU%u before SMC: entry=%08x CSR=%08x halt=%08x park=%lu\n",
+ 			cpu, readl(mailbox + 8), flowctrl_read_cpu_csr(cpu),
+ 			halt, park);
+-	if (cpu)
++	if (cpu) {
+ 		srt_monitor_idle(1, park);
+-	else
++	} else {
++		tegra_surface_rt_cluster_mark(4);
+ 		tegra_surface_rt_idle_cpu0(srt_flush_disable_outer);
++	}
+ 	if (debug)
+ 		pr_info("CPU%u SMC returned without reset\n", cpu);
+ 	return -EINTR;
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -204,11 +204,14 @@
+ 	int err;
+ 
+ 	tegra_pm_set(TEGRA_SUSPEND_LP2);
++	tegra_surface_rt_cluster_mark(3);
+ 
+ 	cpu_cluster_pm_enter();
+ 	suspend_cpu_complex();
+ 
+ 	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, &tegra_sleep_cpu);
++	if (!err)
++		tegra_surface_rt_cluster_mark(5);
+ 
+ 	/*
+ 	 * Resume L2 cache if it wasn't re-enabled early during resume,
+@@ -217,6 +220,8 @@
+ 	 * hence re-enabling is a no-op. This is always a no-op on Tegra114+.
+ 	 */
+ 	outer_resume();
++	if (!err)
++		tegra_surface_rt_cluster_mark(6);
+ 
+ 	restore_cpu_complex();
+ 	cpu_cluster_pm_exit();
+diff --git a/drivers/cpuidle/cpuidle-tegra.c b/drivers/cpuidle/cpuidle-tegra.c
+--- a/drivers/cpuidle/cpuidle-tegra.c
++++ b/drivers/cpuidle/cpuidle-tegra.c
+@@ -118,10 +118,14 @@
+ 		ret = cpu_suspend(cpu, tegra_pm_park_secondary_cpu);
+ 	} else {
+ 		ret = tegra_cpuidle_wait_for_secondary_cpus_parking();
++		if (!ret) {
++			tegra_surface_rt_cluster_mark(2);
++			ret = tegra_pm_enter_lp2();
++		}
++
++		tegra_cpuidle_unpark_secondary_cpus();
+ 		if (!ret)
+-			ret = tegra_pm_enter_lp2();
+-
+-		tegra_cpuidle_unpark_secondary_cpus();
++			tegra_surface_rt_cluster_mark(7);
+ 	}
+ 
+ 	if (tegra_surface_rt_efi())
+@@ -189,9 +193,11 @@
+ 	 * CPU cores, GIC and L2 cache).
+ 	 */
+ 	if (index == TEGRA_CC6) {
++		tegra_surface_rt_cluster_mark(0);
+ 		err = tegra_cpuidle_coupled_barrier(dev);
+ 		if (err)
+ 			return err;
++		tegra_surface_rt_cluster_mark(1);
+ 	}
+ 
+ 	local_fiq_disable();
+diff --git a/include/soc/tegra/surface-rt-idle.h b/include/soc/tegra/surface-rt-idle.h
+--- a/include/soc/tegra/surface-rt-idle.h
++++ b/include/soc/tegra/surface-rt-idle.h
+@@ -16,6 +16,7 @@
+ bool tegra_surface_rt_cluster_idle_ready(void);
+ int tegra_surface_rt_idle_enter(unsigned long park);
+ void tegra_surface_rt_idle_complete(void);
++void tegra_surface_rt_cluster_mark(unsigned int phase);
+ #else
+ static inline bool tegra_surface_rt_idle_ready(void)
+ {
+@@ -40,6 +41,10 @@
+ static inline void tegra_surface_rt_idle_complete(void)
+ {
+ }
++
++static inline void tegra_surface_rt_cluster_mark(unsigned int phase)
++{
++}
+ #endif
+ 
+ #endif

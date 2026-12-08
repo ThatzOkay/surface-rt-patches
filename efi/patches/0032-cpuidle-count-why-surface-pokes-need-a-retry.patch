@@ -1,0 +1,129 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] cpuidle: count why Surface coupled-idle pokes need a retry
+
+Diagnostics only, no behaviour change. With the poke retry (0029/0031)
+the original call-function IPI of a coupled-idle poke is lost on about
+5% of CC6 entries, and on CPU1 about once a second after the first few
+minutes. This records, per target CPU, for every poke and for the pokes
+that needed a retry: whether the target's call_single_queue was
+non-empty when the poke was queued (generic code then sends no IPI of
+its own), plus the target's stage and the poking CPU of the last poke.
+
+Counters only: no locks, no printk, no GIC access in the idle wait path.
+New read-only (0400) coupled.* parameters: srt_poke_total,
+srt_poke_hist, srt_retry_hist, srt_poke_info, srt_retry_last.
+
+ARM defines no TIF_POLLING_NRFLAG, so set_nr_if_polling() is the
+return-false stub and the "target polls, no IPI is sent" case cannot
+happen; it is not recorded.
+
+Checked: drivers/cpuidle/coupled.o and kernel/smp.o build with clang
+(LLVM=1) without warnings. Not run on hardware yet.
+
+---
+--- a/drivers/cpuidle/coupled.c
++++ b/drivers/cpuidle/coupled.c
+@@ -152,12 +152,38 @@
+ 			 uint, NULL, 0400);
+ module_param_array_named(srt_poke_retry_failure, srt_poke_retry_failure,
+ 			 uint, NULL, 0400);
++/*
++ * Poke cause diagnostics (read-only, counters only, no locks, no printk).
++ * Flags recorded when a poke is queued on the target CPU:
++ *   bit0: target's call_single_queue was non-empty (generic code then sends
++ *         no IPI of its own for this poke)
++ *   (ARM defines no TIF_POLLING_NRFLAG, so set_nr_if_polling() is always
++ *   false and the "no IPI because the target polls" case cannot happen.)
++ * srt_poke_hist/srt_retry_hist are [target * 8 + flags]: every poke, and
++ * the pokes that needed an IPI retry. srt_poke_info per target is the last
++ * poke: flags | stage of the target at poke time << 8 | poking CPU << 16.
++ * srt_retry_last is srt_poke_info of the last poke that needed a retry.
++ */
++static unsigned int srt_poke_total[4];
++static unsigned int srt_poke_hist[32];
++static unsigned int srt_retry_hist[32];
++static unsigned int srt_poke_info[4];
++static unsigned int srt_retry_last[4];
++module_param_array_named(srt_poke_total, srt_poke_total, uint, NULL, 0400);
++module_param_array_named(srt_poke_hist, srt_poke_hist, uint, NULL, 0400);
++module_param_array_named(srt_retry_hist, srt_retry_hist, uint, NULL, 0400);
++module_param_array_named(srt_poke_info, srt_poke_info, uint, NULL, 0400);
++module_param_array_named(srt_retry_last, srt_retry_last, uint, NULL, 0400);
++MODULE_PARM_DESC(srt_poke_hist, "Pokes by [target*8+flags]");
++MODULE_PARM_DESC(srt_retry_hist, "Pokes that needed an IPI retry by [target*8+flags]");
++MODULE_PARM_DESC(srt_retry_last, "Info word of the last poke that needed a retry");
+ MODULE_PARM_DESC(srt_poke_retry, "Bounded Surface call-function IPI recovery");
+ MODULE_PARM_DESC(srt_poke_retry_extra, "Additional IPIs after the first retry");
+ MODULE_PARM_DESC(srt_poke_retry_exhausted, "Waits still pending after three IPIs");
+ MODULE_PARM_DESC(srt_poke_retry_failure, "First exhausted wait snapshot per CPU");
+ module_param_array_named(srt_coupled_snapshot, srt_coupled_snapshot,
+ 			 uint, NULL, 0400);
++extern bool srt_call_single_queue_empty(int cpu);
+ #endif
+ 
+ static void cpuidle_srt_coupled_stage(struct cpuidle_device *dev,
+@@ -390,8 +416,24 @@
+ {
+ 	call_single_data_t *csd = &per_cpu(cpuidle_coupled_poke_cb, cpu);
+ 
+-	if (!cpumask_test_and_set_cpu(cpu, &cpuidle_coupled_poke_pending))
++	if (!cpumask_test_and_set_cpu(cpu, &cpuidle_coupled_poke_pending)) {
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++		if (cpu < 4) {
++			/* Prediction made just before queueing; may race. */
++			unsigned int flags = !srt_call_single_queue_empty(cpu);
++
++			WRITE_ONCE(srt_poke_total[cpu],
++				   READ_ONCE(srt_poke_total[cpu]) + 1);
++			WRITE_ONCE(srt_poke_hist[cpu * 8 + flags],
++				   READ_ONCE(srt_poke_hist[cpu * 8 + flags]) + 1);
++			WRITE_ONCE(srt_poke_info[cpu],
++				   flags |
++				   (READ_ONCE(srt_coupled_snapshot[cpu * 5]) << 8) |
++				   (raw_smp_processor_id() << 16));
++		}
++#endif
+ 		smp_call_function_single_async(cpu, csd);
++	}
+ }
+ 
+ /**
+@@ -489,12 +531,18 @@
+ 		cpuidle_srt_coupled_stage(dev, drv, state, 0x5e);
+ 		if (!cpumask_test_cpu(cpu, &cpuidle_coupled_poke_pending))
+ 			return attempt != 0;
+-		if (!attempt)
++		if (!attempt) {
++			unsigned int info = READ_ONCE(srt_poke_info[cpu]);
++
+ 			WRITE_ONCE(srt_poke_retry_count[cpu],
+ 				   READ_ONCE(srt_poke_retry_count[cpu]) + 1);
+-		else
++			WRITE_ONCE(srt_retry_hist[cpu * 8 + (info & 7)],
++				   READ_ONCE(srt_retry_hist[cpu * 8 + (info & 7)]) + 1);
++			WRITE_ONCE(srt_retry_last[cpu], info);
++		} else {
+ 			WRITE_ONCE(srt_poke_retry_extra[cpu],
+ 				   READ_ONCE(srt_poke_retry_extra[cpu]) + 1);
++		}
+ 		/* Re-notify the queue; never clear its bit or run callbacks. */
+ 		arch_send_call_function_single_ipi(cpu);
+ 		cpuidle_srt_coupled_stage(dev, drv, state, 0x5f);
+--- a/kernel/smp.c
++++ b/kernel/smp.c
+@@ -377,6 +377,15 @@
+ 
+ static DEFINE_PER_CPU_SHARED_ALIGNED(call_single_data_t, csd_data);
+ 
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++/* Surface RT coupled-idle diagnostics: is the target's queue non-empty? */
++bool srt_call_single_queue_empty(int cpu);
++bool srt_call_single_queue_empty(int cpu)
++{
++	return llist_empty(&per_cpu(call_single_queue, cpu));
++}
++#endif
++
+ void __smp_call_single_queue(int cpu, struct llist_node *node)
+ {
+ 	/*

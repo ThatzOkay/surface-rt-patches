@@ -1,0 +1,91 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: avoid printing while EFI cluster cores are parked
+
+The Surface CC6 path can park console users. Restrict entry debug prints
+to secondary C7, suppress parked-cluster timeout/error prints on Surface,
+and retain rejected counters and visible diagnostics. Other boards retain
+the existing error messages. This avoids a diagnostic-induced stall but
+does not establish that printing caused the observed hardware failure.
+
+Distinguish EAGAIN, EIO and EINTR in the optional abort marker to identify
+the pre-cache-handoff rejection seen on the previous cluster trial.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -138,10 +138,12 @@
+ 		0xff8000, 0xffffff, 0xff8000, 0xffffff,
+ 		0xff00ff, 0xff8000,
+ 		0xff0000, 0x0000ff,
++		0xff8000, 0x0000ff, 0xff00ff,
+ 	};
+ 	static const u8 cells[] = {
+ 		0, 1, 2, 3, 4, 5, 6, 7,
+ 		4, 4, 4, 5, 6, 6, 7, 7, 4, 4, 4, 4,
++		5, 5, 5,
+ 	};
+ 
+ 	if (srt_idle_request != SRT_IDLE_ON || smp_processor_id() ||
+@@ -496,7 +498,9 @@
+ 	if (!cpu)
+ 		tegra_surface_rt_cluster_mark(17);
+ 
+-	debug = srt_idle_defer && stage == 3 && srt_debug_entries[cpu]++ < 4;
++	/* Console users may be parked during cluster entry or abort. */
++	debug = cpu && !park && srt_idle_defer && stage == 3 &&
++		srt_debug_entries[cpu]++ < 4;
+ 	mailbox = srt_mailboxes[cpu];
+ 	if (srt_mailbox_armed[cpu] || readl(mailbox + 8))
+ 		return -EBUSY;
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -223,6 +223,12 @@
+ 	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, &tegra_sleep_cpu);
+ 	if (!err)
+ 		tegra_surface_rt_cluster_mark(5);
++	else if (err == -EAGAIN)
++		tegra_surface_rt_cluster_mark(20);
++	else if (err == -EIO)
++		tegra_surface_rt_cluster_mark(21);
++	else if (err == -EINTR)
++		tegra_surface_rt_cluster_mark(22);
+ 	else
+ 		tegra_surface_rt_cluster_mark(11);
+ 
+diff --git a/drivers/cpuidle/cpuidle-tegra.c b/drivers/cpuidle/cpuidle-tegra.c
+--- a/drivers/cpuidle/cpuidle-tegra.c
++++ b/drivers/cpuidle/cpuidle-tegra.c
+@@ -85,12 +85,14 @@
+ 
+ 		} while (timeout_us--);
+ 
+-		pr_err("secondary CPU taking too long to park\n");
+-
+-		tegra_cpuidle_report_cpus_state();
+-	}
+-
+-	pr_err("timed out waiting secondaries to park\n");
++		if (!tegra_surface_rt_efi()) {
++			pr_err("secondary CPU taking too long to park\n");
++			tegra_cpuidle_report_cpus_state();
++		}
++	}
++
++	if (!tegra_surface_rt_efi())
++		pr_err("timed out waiting secondaries to park\n");
+ 
+ 	return -ETIMEDOUT;
+ }
+@@ -272,7 +274,8 @@
+ 		ret = tegra_cpuidle_state_enter(dev, index, cpu);
+ 
+ 	if (ret < 0) {
+-		if (ret != -EINTR || index != TEGRA_CC6)
++		if (!(index == TEGRA_CC6 && tegra_surface_rt_efi()) &&
++		    (ret != -EINTR || index != TEGRA_CC6))
+ 			pr_err_once("failed to enter state %d err: %d\n",
+ 				    index, ret);
+ 		index = -1;

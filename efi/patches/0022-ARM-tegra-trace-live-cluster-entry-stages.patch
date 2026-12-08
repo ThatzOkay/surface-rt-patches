@@ -1,0 +1,250 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: trace live cluster entry stages per CPU
+
+Repeated CC6 trials can stall after all recorded returns finished cleanup.
+Show a live per-core stage in a third framebuffer row so an unfinished
+entry is distinguishable from the completed-return counters. Record
+barrier, CPU PM, park, firmware and CPU0 cluster restore boundaries.
+
+Keep all writes in the cache-enabled C path and preserve existing power
+operations. Require framebuffer height for the extra row when arming.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -174,8 +174,8 @@
+ }
+ 
+ /* Four hexadecimal digits remain readable after repeated cluster entries. */
+-static void srt_screen_cpu_count(unsigned int cpu, bool exited,
+-				 unsigned int count, u32 color)
++static void srt_screen_cpu_count(unsigned int cpu,
++				 unsigned int count, u32 color, unsigned int top)
+ {
+ 	static const u8 digits[16][7] = {
+ 		{ 14, 17, 19, 21, 25, 17, 14 },
+@@ -196,7 +196,6 @@
+ 		{ 31, 16, 16, 30, 16, 16, 16 },
+ 	};
+ 	unsigned int digit, x, y, left = 52 + cpu * 160;
+-	unsigned int top = exited ? 281 : 233;
+ 	u32 ink = cpu == 1 || cpu == 3 ? 0xffffff : 0;
+ 
+ 	for (digit = 0; digit < 4; digit++) {
+@@ -238,7 +237,35 @@
+ 		WRITE_ONCE(srt_cluster_cpu_seen[cpu],
+ 			   READ_ONCE(srt_cluster_cpu_seen[cpu]) | bit);
+ 	}
+-	srt_screen_cpu_count(cpu, exited, count, colors[cpu]);
++	srt_screen_cpu_count(cpu, count, colors[cpu],
++			     exited ? 281 : 233);
++}
++
++static unsigned int srt_cluster_cpu_stage[SRT_CPU_COUNT];
++static bool srt_cluster_stage_seen[SRT_CPU_COUNT];
++module_param_array_named(cluster_cpu_stage, srt_cluster_cpu_stage,
++			 uint, NULL, 0400);
++
++void tegra_surface_rt_cluster_cpu_stage(unsigned int cpu, unsigned int stage)
++{
++	static const u32 colors[] = { 0xffff00, 0x0000ff, 0x00ff00, 0xff00ff };
++	unsigned int x, y;
++
++	if (!srt_idle_ready || srt_idle_request != SRT_IDLE_ON ||
++	    cpu >= SRT_CPU_COUNT || stage > 255)
++		return;
++	WRITE_ONCE(srt_cluster_cpu_stage[cpu], stage);
++	/* Acquire the WC mapping pinned by the explicit diagnostic setter. */
++	if (!smp_load_acquire(&srt_screen_enabled))
++		return;
++	if (!srt_cluster_stage_seen[cpu]) {
++		for (y = 384; y < 416; y++)
++			for (x = 16 + cpu * 160; x < 144 + cpu * 160; x++)
++				writel_relaxed(colors[cpu], srt_screen +
++					       y * srt_screen_stride + x);
++		srt_cluster_stage_seen[cpu] = true;
++	}
++	srt_screen_cpu_count(cpu, stage, colors[cpu], 393);
+ }
+ 
+ void tegra_surface_rt_cluster_mark(unsigned int phase)
+@@ -308,8 +335,8 @@
+ 		goto put;
+ 	}
+ 	if (srt_idle_request == SRT_IDLE_ON &&
+-	    (info->var.yres < 304 ||
+-	     info->screen_size < 304 * info->fix.line_length)) {
++	    (info->var.yres < 416 ||
++	     info->screen_size < 416 * info->fix.line_length)) {
+ 		err = -EOPNOTSUPP;
+ 		goto put;
+ 	}
+@@ -628,6 +655,8 @@
+ 	}
+ 	if (!cpu)
+ 		tegra_surface_rt_cluster_mark(17);
++
++	tegra_surface_rt_cluster_cpu_stage(cpu, 0x10);
+ 
+ 	/* Console users may be parked during cluster entry or abort. */
+ 	debug = cpu && !park && srt_idle_defer && stage == 3 &&
+@@ -734,12 +763,14 @@
+ 		pr_info("CPU%u before SMC: entry=%08x CSR=%08x halt=%08x park=%lu\n",
+ 			cpu, readl(mailbox + 8), flowctrl_read_cpu_csr(cpu),
+ 			halt, park);
++	tegra_surface_rt_cluster_cpu_stage(cpu, 0x11);
+ 	if (cpu) {
+ 		srt_monitor_idle(1, park);
+ 	} else {
+ 		tegra_surface_rt_cluster_mark(4);
+ 		tegra_surface_rt_idle_cpu0(srt_flush_outer);
+ 	}
++	tegra_surface_rt_cluster_cpu_stage(cpu, 0x12);
+ 	if (debug)
+ 		pr_info("CPU%u SMC returned without reset\n", cpu);
+ 	return -EINTR;
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -212,12 +212,15 @@
+ {
+ 	int err;
+ 
++	tegra_surface_rt_cluster_cpu_stage(0, 0x20);
+ 	tegra_pm_set(TEGRA_SUSPEND_LP2);
+ 	tegra_surface_rt_cluster_mark(3);
+ 
+ 	cpu_cluster_pm_enter();
++	tegra_surface_rt_cluster_cpu_stage(0, 0x21);
+ 	tegra_surface_rt_cluster_mark(8);
+ 	suspend_cpu_complex();
++	tegra_surface_rt_cluster_cpu_stage(0, 0x22);
+ 	tegra_surface_rt_cluster_mark(9);
+ 
+ 	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, &tegra_sleep_cpu);
+@@ -234,6 +237,7 @@
+ 		tegra_surface_rt_cluster_mark(11);
+ 	}
+ 
++	tegra_surface_rt_cluster_cpu_stage(0, 0x23);
+ 	/*
+ 	 * Resume L2 cache if it wasn't re-enabled early during resume,
+ 	 * which is the case for Tegra30 that has to re-enable the cache
+@@ -241,15 +245,18 @@
+ 	 * hence re-enabling is a no-op. This is always a no-op on Tegra114+.
+ 	 */
+ 	outer_resume();
++	tegra_surface_rt_cluster_cpu_stage(0, 0x24);
+ 	if (!err)
+ 		tegra_surface_rt_cluster_mark(6);
+ 	else
+ 		tegra_surface_rt_cluster_mark(12);
+ 
+ 	restore_cpu_complex();
++	tegra_surface_rt_cluster_cpu_stage(0, 0x25);
+ 	if (err)
+ 		tegra_surface_rt_cluster_mark(13);
+ 	cpu_cluster_pm_exit();
++	tegra_surface_rt_cluster_cpu_stage(0, 0x26);
+ 	if (err)
+ 		tegra_surface_rt_cluster_mark(14);
+ 
+diff --git a/drivers/cpuidle/cpuidle-tegra.c b/drivers/cpuidle/cpuidle-tegra.c
+--- a/drivers/cpuidle/cpuidle-tegra.c
++++ b/drivers/cpuidle/cpuidle-tegra.c
+@@ -116,8 +116,10 @@
+ {
+ 	int ret;
+ 
++	tegra_surface_rt_cluster_cpu_stage(cpu, 5);
+ 	if (cpu > 0) {
+ 		ret = cpu_suspend(cpu, tegra_pm_park_secondary_cpu);
++		tegra_surface_rt_cluster_cpu_stage(cpu, 9);
+ 	} else {
+ 		ret = tegra_cpuidle_wait_for_secondary_cpus_parking();
+ 		if (!ret) {
+@@ -125,7 +127,9 @@
+ 			ret = tegra_pm_enter_lp2();
+ 		}
+ 
++		tegra_surface_rt_cluster_cpu_stage(cpu, 8);
+ 		tegra_cpuidle_unpark_secondary_cpus();
++		tegra_surface_rt_cluster_cpu_stage(cpu, 9);
+ 		if (!ret)
+ 			tegra_surface_rt_cluster_mark(7);
+ 		else
+@@ -136,6 +140,7 @@
+ 		if (!ret)
+ 			tegra_surface_rt_cluster_cpu_mark(cpu, false);
+ 		tegra_surface_rt_idle_complete();
++		tegra_surface_rt_cluster_cpu_stage(cpu, 10);
+ 	}
+ 
+ 	return ret;
+@@ -200,16 +205,22 @@
+ 	 * CPU cores, GIC and L2 cache).
+ 	 */
+ 	if (index == TEGRA_CC6) {
++		tegra_surface_rt_cluster_cpu_stage(cpu, 1);
+ 		tegra_surface_rt_cluster_mark(0);
+ 		err = tegra_cpuidle_coupled_barrier(dev);
+ 		if (err)
+ 			return err;
+ 		tegra_surface_rt_cluster_mark(1);
++		tegra_surface_rt_cluster_cpu_stage(cpu, 2);
+ 	}
+ 
+ 	local_fiq_disable();
+ 	tegra_pm_set_cpu_in_lp2();
++	if (index == TEGRA_CC6)
++		tegra_surface_rt_cluster_cpu_stage(cpu, 3);
+ 	cpu_pm_enter();
++	if (index == TEGRA_CC6)
++		tegra_surface_rt_cluster_cpu_stage(cpu, 4);
+ 
+ 	ct_cpuidle_enter();
+ 
+@@ -229,11 +240,16 @@
+ 
+ 	ct_cpuidle_exit();
+ 
++	if (index == TEGRA_CC6)
++		tegra_surface_rt_cluster_cpu_stage(cpu, 11);
+ 	cpu_pm_exit();
+ 	tegra_pm_clear_cpu_in_lp2();
+ 	local_fiq_enable();
+-	if (index == TEGRA_CC6 && !err)
+-		tegra_surface_rt_cluster_cpu_mark(cpu, true);
++	if (index == TEGRA_CC6) {
++		if (!err)
++			tegra_surface_rt_cluster_cpu_mark(cpu, true);
++		tegra_surface_rt_cluster_cpu_stage(cpu, 12);
++	}
+ 
+ 	return err ?: index;
+ }
+diff --git a/include/soc/tegra/surface-rt-idle.h b/include/soc/tegra/surface-rt-idle.h
+--- a/include/soc/tegra/surface-rt-idle.h
++++ b/include/soc/tegra/surface-rt-idle.h
+@@ -20,6 +20,7 @@
+ bool tegra_surface_rt_cluster_entry_allowed(void);
+ void tegra_surface_rt_cluster_returned(void);
+ void tegra_surface_rt_cluster_cpu_mark(unsigned int cpu, bool exited);
++void tegra_surface_rt_cluster_cpu_stage(unsigned int cpu, unsigned int stage);
+ #else
+ static inline bool tegra_surface_rt_idle_ready(void)
+ {
+@@ -61,6 +62,11 @@
+ static inline void tegra_surface_rt_cluster_cpu_mark(unsigned int cpu, bool exited)
+ {
+ }
++
++static inline void tegra_surface_rt_cluster_cpu_stage(unsigned int cpu,
++						      unsigned int stage)
++{
++}
+ #endif
+ 
+ #endif
