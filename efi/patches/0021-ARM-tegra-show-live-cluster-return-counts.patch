@@ -1,0 +1,96 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: show live per-core cluster return counts
+
+The 32-return hardware trial stalled after earlier bounded trials passed.
+Once-only colored markers cannot identify a core left behind on a later
+entry. Render the low 16 bits of each per-core return and cleanup counter
+as four hexadecimal digits inside its existing framebuffer cell.
+
+Keep the first background paint and update only the small digit area on
+subsequent returns. Preserve the existing screen and firmware guards.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -173,10 +173,53 @@
+ 	dsb(sy);
+ }
+ 
++/* Four hexadecimal digits remain readable after repeated cluster entries. */
++static void srt_screen_cpu_count(unsigned int cpu, bool exited,
++				 unsigned int count, u32 color)
++{
++	static const u8 digits[16][7] = {
++		{ 14, 17, 19, 21, 25, 17, 14 },
++		{ 4, 12, 4, 4, 4, 4, 14 },
++		{ 14, 17, 1, 2, 4, 8, 31 },
++		{ 30, 1, 1, 14, 1, 1, 30 },
++		{ 2, 6, 10, 18, 31, 2, 2 },
++		{ 31, 16, 16, 30, 1, 1, 30 },
++		{ 14, 16, 16, 30, 17, 17, 14 },
++		{ 31, 1, 2, 4, 8, 8, 8 },
++		{ 14, 17, 17, 14, 17, 17, 14 },
++		{ 14, 17, 17, 15, 1, 1, 14 },
++		{ 14, 17, 17, 31, 17, 17, 17 },
++		{ 30, 17, 17, 30, 17, 17, 30 },
++		{ 14, 17, 16, 16, 16, 17, 14 },
++		{ 30, 17, 17, 17, 17, 17, 30 },
++		{ 31, 16, 16, 30, 16, 16, 31 },
++		{ 31, 16, 16, 30, 16, 16, 16 },
++	};
++	unsigned int digit, x, y, left = 52 + cpu * 160;
++	unsigned int top = exited ? 281 : 233;
++	u32 ink = cpu == 1 || cpu == 3 ? 0xffffff : 0;
++
++	for (digit = 0; digit < 4; digit++) {
++		unsigned int value = (count >> (12 - digit * 4)) & 15;
++
++		for (y = 0; y < 14; y++) {
++			for (x = 0; x < 10; x++) {
++				u32 pixel = digits[value][y / 2] & BIT(4 - x / 2) ?
++					    ink : color;
++
++				writel_relaxed(pixel, srt_screen +
++					       (top + y) * srt_screen_stride +
++					       left + digit * 14 + x);
++			}
++		}
++	}
++	dsb(sy);
++}
++
+ void tegra_surface_rt_cluster_cpu_mark(unsigned int cpu, bool exited)
+ {
+ 	static const u32 colors[] = { 0xffff00, 0x0000ff, 0x00ff00, 0xff00ff };
+-	unsigned int *counter;
++	unsigned int *counter, count;
+ 	u8 bit = exited ? BIT(1) : BIT(0);
+ 
+ 	if (!srt_idle_ready || srt_idle_request != SRT_IDLE_ON ||
+@@ -184,14 +227,18 @@
+ 		return;
+ 	counter = exited ? &srt_cluster_cpu_exits[cpu] :
+ 			   &srt_cluster_cpu_returns[cpu];
+-	WRITE_ONCE(*counter, READ_ONCE(*counter) + 1);
++	count = READ_ONCE(*counter) + 1;
++	WRITE_ONCE(*counter, count);
+ 	/* Acquire the pinned WC mapping before painting each CPU's own cell. */
+-	if (!smp_load_acquire(&srt_screen_enabled) ||
+-	    (READ_ONCE(srt_cluster_cpu_seen[cpu]) & bit))
++	if (!smp_load_acquire(&srt_screen_enabled))
+ 		return;
+-	srt_screen_cpu_paint(cpu, exited, colors[cpu]);
+-	WRITE_ONCE(srt_cluster_cpu_seen[cpu],
+-		   READ_ONCE(srt_cluster_cpu_seen[cpu]) | bit);
++
++	if (!(READ_ONCE(srt_cluster_cpu_seen[cpu]) & bit)) {
++		srt_screen_cpu_paint(cpu, exited, colors[cpu]);
++		WRITE_ONCE(srt_cluster_cpu_seen[cpu],
++			   READ_ONCE(srt_cluster_cpu_seen[cpu]) | bit);
++	}
++	srt_screen_cpu_count(cpu, exited, count, colors[cpu]);
+ }
+ 
+ void tegra_surface_rt_cluster_mark(unsigned int phase)

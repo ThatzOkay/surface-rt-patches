@@ -1,0 +1,183 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: mark Linux resume restoration stages
+
+Extend the explicitly armed Surface RT framebuffer diagnostic into the
+Linux resume path. Mark mode setup, saved-context selection and the
+point before MMU enable without touching the live context registers.
+Split the physical stripe into a D-cache-state indicator and stage color.
+
+Keep the marker disabled for other CPUs, unarmed row tables, unexpected
+MMU-on entry and configurations without Tegra30 PM sleep. Distinguish
+C completion entry from completed flow cleanup. Reset remains unchanged.
+
+Hardware CPU idle is still experimental; these are diagnostic markers.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -258,6 +258,8 @@
+ 	if (!srt_idle_ready || cpu >= SRT_CPU_COUNT || !srt_mailbox_armed[cpu])
+ 		return;
+ 
++	if (cpu == 1 && srt_reset_test_inflight)
++		srt_screen_mark(6, 0x0080ff);
+ 	flowctrl_cpu_suspend_exit(cpu);
+ 	flowctrl_write_cpu_halt(cpu, 0);
+ 	if (cpu == 1 && srt_reset_test_inflight) {
+diff --git a/arch/arm/mach-tegra/surface-rt-idle-sleep.S b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+--- a/arch/arm/mach-tegra/surface-rt-idle-sleep.S
++++ b/arch/arm/mach-tegra/surface-rt-idle-sleep.S
+@@ -3,6 +3,7 @@
+ #include <linux/linkage.h>
+ #include <asm/assembler.h>
+ #include <asm/cp15.h>
++#include <asm/surface-rt-idle-trace.h>
+ 
+ .arch armv7-a
+ .arch_extension sec
+@@ -15,36 +16,7 @@
+  * the original resume path unchanged rather than store to unknown aliases.
+  */
+ ENTRY(tegra_surface_rt_idle_resume)
+-	mrc	p15, 0, r5, c1, c0, 0
+-	tst	r5, #CR_M
+-	bne	cpu_resume_arm
+-	mov	r7, r0
+-	adr_l	r0, tegra_srt_resume_screen_rows
+-	mov	r4, #64
+-	movw	r3, #0x8000
+-	movt	r3, #0x00ff
+-1:
+-	ldr	r1, [r0], #4
+-	mov	r2, #32
+-2:
+-	str	r3, [r1], #4
+-	subs	r2, r2, #1
+-	bne	2b
+-	/* Cortex-A9 has 32-byte lines; drain any enabled normal-world cache. */
+-	tst	r5, #CR_C
+-	beq	4f
+-	sub	r1, r1, #128
+-	mov	r2, #4
+-3:
+-	mcr	p15, 0, r1, c7, c10, 1
+-	add	r1, r1, #32
+-	subs	r2, r2, #1
+-	bne	3b
+-4:
+-	subs	r4, r4, #1
+-	bne	1b
+-	dsb	sy
+-	mov	r0, r7
++	srt_resume_mark 0xff8000, r1, r2, r3, r4, r5, r6
+ 	b	cpu_resume_arm
+ ENDPROC(tegra_surface_rt_idle_resume)
+ 
+diff --git a/arch/arm/kernel/sleep.S b/arch/arm/kernel/sleep.S
+--- a/arch/arm/kernel/sleep.S
++++ b/arch/arm/kernel/sleep.S
+@@ -5,6 +5,7 @@
+ #include <asm/assembler.h>
+ #include <asm/glue-cache.h>
+ #include <asm/glue-proc.h>
++#include <asm/surface-rt-idle-trace.h>
+ 	.text
+ 
+ /*
+@@ -108,6 +109,8 @@
+ 	.align	5
+ 	.pushsection	.idmap.text,"ax"
+ ENTRY(cpu_resume_mmu)
++	/* Only r0 (saved SCTLR) and the saved virtual SP remain live here. */
++	srt_resume_mark 0xff00ff, r1, r2, r3, r4, r5, r6
+ 	ldr	r3, =cpu_resume_after_mmu
+ 	instr_sync
+ 	mcr	p15, 0, r0, c1, c0, 0	@ turn on MMU, I-cache, etc
+@@ -162,6 +165,7 @@
+ #endif
+ 	safe_svcmode_maskall r1
+ no_hyp:
++	srt_resume_mark 0x0080ff, r1, r2, r3, r4, r5, r6
+ 	mov	r1, #0
+ 	ALT_SMP(mrc p15, 0, r0, c0, c0, 5)
+ 	ALT_UP_B(1f)
+@@ -176,6 +180,8 @@
+ 1:
+ 	ldr_l	r0, sleep_save_sp + SLEEP_SAVE_SP_PHYS
+ 	ldr	r0, [r0, r1, lsl #2]
++	/* Preserve the selected context pointer; r1 is no longer needed. */
++	srt_resume_mark 0xffffff, r1, r2, r3, r4, r5, r6
+ 
+ 	@ load phys pgd, stack, resume fn
+   ARM(	ldmia	r0!, {r1, sp, pc}	)
+diff --git a/arch/arm/include/asm/surface-rt-idle-trace.h b/arch/arm/include/asm/surface-rt-idle-trace.h
+--- /dev/null
++++ b/arch/arm/include/asm/surface-rt-idle-trace.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ASM_SURFACE_RT_IDLE_TRACE_H
++#define __ASM_SURFACE_RT_IDLE_TRACE_H
++
++#include <asm/cp15.h>
++
++/*
++ * Temporary physical resume checkpoints. All six scratch registers are
++ * caller-selected; no stack, calls, or live context registers are touched.
++ * The left half is green with D-cache off, red with D-cache on. The right
++ * half shows the selected checkpoint color. A zero row table disables it.
++ */
++	.macro srt_resume_mark color, table, ptr, count, pixel, rows, control
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++	mrc	p15, 0, \control, c0, c0, 5
++	and	\control, \control, #3
++	cmp	\control, #1
++	bne	.Lsrt_done\@
++	mrc	p15, 0, \control, c1, c0, 0
++	tst	\control, #CR_M
++	bne	.Lsrt_done\@
++	adr_l	\table, tegra_srt_resume_screen_rows
++	ldr	\ptr, [\table]
++	cmp	\ptr, #0
++	beq	.Lsrt_done\@
++	mov	\rows, #64
++.Lsrt_row\@:
++	ldr	\ptr, [\table], #4
++	movw	\pixel, #0xff00
++	movt	\pixel, #0
++	tst	\control, #CR_C
++	beq	.Lsrt_cache_color\@
++	movw	\pixel, #0
++	movt	\pixel, #0xff
++.Lsrt_cache_color\@:
++	mov	\count, #16
++.Lsrt_cache\@:
++	str	\pixel, [\ptr], #4
++	subs	\count, \count, #1
++	bne	.Lsrt_cache\@
++	movw	\pixel, #(\color & 0xffff)
++	movt	\pixel, #((\color >> 16) & 0xffff)
++	mov	\count, #16
++.Lsrt_pixels\@:
++	str	\pixel, [\ptr], #4
++	subs	\count, \count, #1
++	bne	.Lsrt_pixels\@
++	tst	\control, #CR_C
++	beq	.Lsrt_next\@
++	sub	\ptr, \ptr, #128
++	mov	\count, #4
++.Lsrt_clean\@:
++	mcr	p15, 0, \ptr, c7, c10, 1
++	add	\ptr, \ptr, #32
++	subs	\count, \count, #1
++	bne	.Lsrt_clean\@
++.Lsrt_next\@:
++	subs	\rows, \rows, #1
++	bne	.Lsrt_row\@
++	dsb	sy
++.Lsrt_done\@:
++#endif
++	.endm
++
++#endif

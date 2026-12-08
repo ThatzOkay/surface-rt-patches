@@ -1,0 +1,138 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: restore Surface ACTLR FLZ through firmware
+
+The stock secure reset sets ACTLR to 0x41 while the captured Linux context
+requests 0x49. With NSACR.NS_SMP clear, the native nonsecure ACTLR write
+takes an undefined instruction exception. Even when NS_SMP is set, bits
+other than SMP are write ignored. Use the verified secure (2,4) service
+for the exact FLZ-only mismatch in the explicitly armed diagnostic path.
+
+The original monitor instructions preserve the live r5-r11 context. Leave
+the native restore unchanged outside this guarded case. Record uncached
+ACTLR service trace words and normal-world before/after controls for the
+hardware test. This remains a diagnostic candidate, not working-idle proof.
+
+Use the existing long-form PC-relative helper for v7_crval because the
+expanded diagnostic exceeded ADR encoding range.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mm/proc-v7.S b/arch/arm/mm/proc-v7.S
+--- a/arch/arm/mm/proc-v7.S
++++ b/arch/arm/mm/proc-v7.S
+@@ -188,7 +188,41 @@
+ 	srt_resume_mark 0x000000, r0, r2, r3, r4, ip, lr
+ 	mrc	p15, 0, r4, c1, c0, 1	@ Read Auxiliary control register
+ 	teq	r4, r9			@ Is it already set?
+-	mcrne	p15, 0, r9, c1, c0, 1	@ No, so write it
++	beq	.Lv7_actlr_restored
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++	/*
++	 * Surface EFI resets shared ACTLR.FLZ but may deny NS ACTLR writes.
++	 * Only the explicitly armed diagnostic uses the verified (2,4) service.
++	 * TTBRs are installed; r0-r4/ip/lr are scratch, r5-r11 stay live.
++	 */
++	eor	r2, r4, r9
++	cmp	r2, #8
++	bne	.Lv7_actlr_write
++	tst	r9, #8
++	beq	.Lv7_actlr_write
++	adr_l	r2, tegra_srt_resume_screen_rows
++	ldr	r2, [r2]
++	cmp	r2, #0
++	beq	.Lv7_actlr_write
++	adr_l	r2, tegra_srt_actlr_trace
++	str	r4, [r2]
++	str	r9, [r2, #4]
++	mov	r0, #2
++	mov	r1, #4
++	mov	r2, #0
++	mov	r3, #0
++.arch_extension sec
++	smc	#0
++	mrc	p15, 0, r4, c1, c0, 1
++	adr_l	r2, tegra_srt_actlr_trace
++	str	r4, [r2, #8]
++	mov	r3, #1
++	str	r3, [r2, #12]
++	b	.Lv7_actlr_restored
++#endif
++.Lv7_actlr_write:
++	mcr	p15, 0, r9, c1, c0, 1	@ No, so write it
++.Lv7_actlr_restored:
+ 	mcr	p15, 0, r10, c1, c0, 2	@ Co-processor access control
+ 	isb
+ 	dsb
+@@ -553,7 +587,7 @@
+ 	mcr	p14, 6, r0, c0, c0, 0		@ stop userspace TEEHBR access
+ 1:
+ #endif
+-	adr	r3, v7_crval
++	adr_l	r3, v7_crval
+ 	ldmia	r3, {r3, r6}
+  ARM_BE8(orr	r6, r6, #1 << 25)		@ big-endian page tables
+ #ifdef CONFIG_SWP_EMULATE
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -78,6 +78,9 @@
+ module_param_array_named(flow_snapshot, srt_flow_snapshot, uint, NULL, 0400);
+ MODULE_PARM_DESC(flow_snapshot, "Per-CPU CSR/HALT readbacks before firmware entry");
+ static u32 srt_reset_checks[5];
++static u32 srt_resume_controls[3];
++module_param_array_named(resume_controls, srt_resume_controls, uint, NULL, 0400);
++MODULE_PARM_DESC(resume_controls, "ACTLR before park, after resume, resumed NSACR");
+ static bool srt_reset_test_inflight;
+ static bool srt_reset_callback_ready;
+ static atomic_t srt_reset_job_pending = ATOMIC_INIT(0);
+@@ -94,6 +97,8 @@
+ static unsigned int srt_screen_checks[8];
+ /* Physical addresses of 128-byte stripes, each wholly inside one page. */
+ u32 tegra_srt_resume_screen_rows[64] __cacheline_aligned;
++/* Read uncached after the trial: ACTLR before, requested, after, used flag. */
++u32 tegra_srt_actlr_trace[4] __cacheline_aligned;
+ asmlinkage void tegra_surface_rt_idle_resume(void);
+ module_param_array_named(resume_screen_rows, tegra_srt_resume_screen_rows,
+ 			 uint, NULL, 0400);
+@@ -179,6 +184,7 @@
+ 	}
+ 	/* CPU1 must read the table with its MMU/cache disabled after reset. */
+ 	sync_cache_w(&tegra_srt_resume_screen_rows);
++	sync_cache_w(&tegra_srt_actlr_trace);
+ 	if (!try_module_get(info->fbops->owner)) {
+ 		err = -ENODEV;
+ 		goto put;
+@@ -258,8 +264,15 @@
+ 	if (!srt_idle_ready || cpu >= SRT_CPU_COUNT || !srt_mailbox_armed[cpu])
+ 		return;
+ 
+-	if (cpu == 1 && srt_reset_test_inflight)
++	if (cpu == 1 && srt_reset_test_inflight) {
++		u32 actlr, nsacr;
++
++		asm volatile("mrc p15, 0, %0, c1, c0, 1" : "=r" (actlr));
++		asm volatile("mrc p15, 0, %0, c1, c1, 2" : "=r" (nsacr));
++		WRITE_ONCE(srt_resume_controls[1], actlr);
++		WRITE_ONCE(srt_resume_controls[2], nsacr);
+ 		srt_screen_mark(6, 0x0080ff);
++	}
+ 	flowctrl_cpu_suspend_exit(cpu);
+ 	flowctrl_write_cpu_halt(cpu, 0);
+ 	if (cpu == 1 && srt_reset_test_inflight) {
+@@ -468,6 +481,7 @@
+ 		return -EAGAIN;
+ 	if (stage == 10) {
+ 		unsigned int count;
++		u32 actlr;
+ 		bool reset_ready = false;
+ 
+ 		/* Pair with the setter before allowing this diagnostic entry. */
+@@ -475,6 +489,8 @@
+ 			return -EOPNOTSUPP;
+ 		if (READ_ONCE(srt_reset_checks[0]))
+ 			return -EAGAIN;
++		asm volatile("mrc p15, 0, %0, c1, c0, 1" : "=r" (actlr));
++		WRITE_ONCE(srt_resume_controls[0], actlr);
+ 		flowctrl_cpu_suspend_exit(cpu);
+ 		flowctrl_write_cpu_halt(cpu, 0);
+ 		if ((flowctrl_read_cpu_csr(cpu) & FLOW_CTRL_CSR_ENABLE) ||

@@ -1,0 +1,206 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: add visible Surface RT reset diagnostics
+
+Keep a diagnostic-only framebuffer reference and paint checkpoints before
+and after the kernel CPU1 reset pulse. Do not add any framebuffer calls
+inside the reset-held interval. Require explicit arming on a deferred
+boot before selecting stage 10. Deep idle remains disabled at boot.
+
+Promote the existing fb_info reference helper declarations to the public
+header for this built-in diagnostic. Pin the framebuffer and its driver
+until reboot, validating the Tegra WC framebuffer format first.
+
+Hardware reset/resume remains unvalidated.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -4,11 +4,13 @@
+ #define pr_fmt(fmt) "surface-rt-idle: " fmt
+ 
+ #include <linux/efi.h>
++#include <linux/fb.h>
+ #include <linux/firmware/trusted_foundations.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/kstrtox.h>
+ #include <linux/moduleparam.h>
++#include <linux/module.h>
+ #include <linux/smp.h>
+ 
+ #include <soc/tegra/surface-rt-idle.h>
+@@ -83,6 +85,97 @@
+ static enum { SRT_IDLE_OFF, SRT_IDLE_PROBE, SRT_IDLE_CORES, SRT_IDLE_ON }
+ 	srt_idle_request;
+ 
++/* Temporary diagnostic: direct WC framebuffer stores, never console calls. */
++static bool srt_screen_enabled;
++static u32 __iomem *srt_screen;
++static unsigned int srt_screen_stride;
++static unsigned int srt_screen_checks[8];
++module_param_array_named(screen_checks, srt_screen_checks, uint, NULL, 0400);
++MODULE_PARM_DESC(screen_checks, "Visible checkpoints reached in reset diagnostic");
++
++static void srt_screen_paint(unsigned int cell, u32 color)
++{
++	unsigned int x, y;
++
++	for (y = 128; y < 192; y++)
++		for (x = 16 + cell * 160; x < 144 + cell * 160; x++)
++			writel_relaxed(color, srt_screen +
++				       y * srt_screen_stride + x);
++	dsb(sy);
++}
++
++static void srt_screen_mark(unsigned int cell, u32 color)
++{
++	/* Acquire the framebuffer mapping published by the root-only setter. */
++	if (!smp_load_acquire(&srt_screen_enabled))
++		return;
++	srt_screen_paint(cell, color);
++	WRITE_ONCE(srt_screen_checks[cell], 1);
++}
++
++static int srt_screen_set(const char *value, const struct kernel_param *param)
++{
++#if IS_BUILTIN(CONFIG_FB)
++	struct fb_info *info;
++	unsigned int cell;
++	bool enable;
++	int err;
++
++	err = kstrtobool(value, &enable);
++	if (err)
++		return err;
++	/* Keep the pinned framebuffer and driver until reboot once armed. */
++	if (!enable)
++		return srt_screen_enabled ? -EBUSY : 0;
++	if (srt_screen_enabled)
++		return 0;
++	if (!srt_idle_ready || !srt_idle_defer || READ_ONCE(srt_entry_stage))
++		return -EBUSY;
++	info = get_fb_info(0);
++	if (IS_ERR_OR_NULL(info))
++		return -ENODEV;
++	lock_fb_info(info);
++	/* tegra fbdev maps its buffer WC, without a deferred shadow buffer. */
++	if (strcmp(info->fix.id, "tegradrmfb") || !info->screen_base ||
++	    info->var.bits_per_pixel != 32 || info->var.xres < 1280 ||
++	    info->var.yres < 192 || info->var.rotate ||
++	    info->var.xoffset || info->var.yoffset ||
++	    info->fix.line_length < 1280 * 4 || info->fix.line_length % 4 ||
++	    info->screen_size < 192 * info->fix.line_length ||
++	    info->var.red.offset != 16 || info->var.red.length != 8 ||
++	    info->var.green.offset != 8 || info->var.green.length != 8 ||
++	    info->var.blue.offset || info->var.blue.length != 8) {
++		err = -EOPNOTSUPP;
++		goto put;
++	}
++	if (!try_module_get(info->fbops->owner)) {
++		err = -ENODEV;
++		goto put;
++	}
++	srt_screen = (u32 __iomem *)info->screen_base;
++	srt_screen_stride = info->fix.line_length / 4;
++	for (cell = 0; cell < 8; cell++)
++		srt_screen_paint(cell, 0x404040);
++	/* Publish the WC mapping and stride before idle CPUs draw to it. */
++	smp_store_release(&srt_screen_enabled, true);
++	unlock_fb_info(info);
++	return 0;
++put:
++	unlock_fb_info(info);
++	put_fb_info(info);
++	return err;
++#else
++	return -EOPNOTSUPP;
++#endif
++}
++
++static const struct kernel_param_ops srt_screen_ops = {
++	.set = srt_screen_set,
++	.get = param_get_bool,
++};
++module_param_cb(screen_trace, &srt_screen_ops, &srt_screen_enabled, 0600);
++MODULE_PARM_DESC(screen_trace, "Pin fb0 once per boot for visible reset checkpoints");
++
+ static int __init srt_idle_setup(char *arg)
+ {
+ 	if (!strcmp(arg, "probe")) {
+@@ -137,6 +230,7 @@
+ 	flowctrl_cpu_suspend_exit(cpu);
+ 	flowctrl_write_cpu_halt(cpu, 0);
+ 	if (cpu == 1 && srt_reset_test_inflight) {
++		srt_screen_mark(6, 0x00ff00);
+ 		if (!readl(srt_mailboxes[cpu] + 8))
+ 			WRITE_ONCE(srt_reset_checks[3], READ_ONCE(srt_reset_checks[3]) + 1);
+ 		srt_reset_test_inflight = false;
+@@ -234,6 +328,7 @@
+ 	local_fiq_disable();
+ 	if (!READ_ONCE(srt_reset_test_inflight))
+ 		goto restore;
++	srt_screen_mark(1, 0x0080ff);
+ 	/* CPU1 must see CPU0 committed to the reset before parking forever. */
+ 	smp_store_release(&srt_reset_callback_ready, true);
+ 	/* CPU1 uses the unconditional firmware park, so it cannot abort here. */
+@@ -250,11 +345,16 @@
+ 	    readl(srt_mailboxes[1] + 8) != virt_to_idmap(cpu_resume_arm) ||
+ 	    (readl(car + 0x470) & BIT(1))) {
+ 		WRITE_ONCE(srt_reset_checks[4], READ_ONCE(srt_reset_checks[4]) + 1);
++		srt_screen_mark(7, 0xff0000);
+ 		goto restore;
+ 	}
++	srt_screen_mark(2, 0x00ff00);
+ 	WRITE_ONCE(srt_reset_checks[0], READ_ONCE(srt_reset_checks[0]) + 1);
++	srt_screen_mark(3, 0xff00ff);
+ 	srt_cpu1_reset_pulse(car, &srt_reset_checks[1]);
++	srt_screen_mark(4, 0x00ffff);
+ 	WRITE_ONCE(srt_reset_checks[2], readl(car + 0x470));
++	srt_screen_mark(5, 0xffffff);
+ restore:
+ 	if (!(flags & PSR_F_BIT))
+ 		local_fiq_enable();
+@@ -334,6 +434,9 @@
+ 		unsigned int count;
+ 		bool reset_ready = false;
+ 
++		/* Pair with the setter before allowing this diagnostic entry. */
++		if (!smp_load_acquire(&srt_screen_enabled))
++			return -EOPNOTSUPP;
+ 		if (READ_ONCE(srt_reset_checks[0]))
+ 			return -EAGAIN;
+ 		flowctrl_cpu_suspend_exit(cpu);
+@@ -346,6 +449,7 @@
+ 			return -EAGAIN;
+ 		WRITE_ONCE(srt_reset_test_inflight, true);
+ 		WRITE_ONCE(srt_reset_callback_ready, false);
++		srt_screen_mark(0, 0xffff00);
+ 		if (!irq_work_queue_on(&srt_reset_work, 0)) {
+ 			WRITE_ONCE(srt_reset_test_inflight, false);
+ 			atomic_set(&srt_reset_job_pending, 0);
+diff --git a/include/linux/fb.h b/include/linux/fb.h
+--- a/include/linux/fb.h
++++ b/include/linux/fb.h
+@@ -613,6 +613,8 @@
+ 			      struct fb_fix_screeninfo *fix);
+ extern int fb_get_options(const char *name, char **option);
+ extern int fb_new_modelist(struct fb_info *info);
++struct fb_info *get_fb_info(unsigned int idx);
++void put_fb_info(struct fb_info *fb_info);
+ 
+ static inline void lock_fb_info(struct fb_info *info)
+ {
+diff --git a/drivers/video/fbdev/core/fb_internal.h b/drivers/video/fbdev/core/fb_internal.h
+--- a/drivers/video/fbdev/core/fb_internal.h
++++ b/drivers/video/fbdev/core/fb_internal.h
+@@ -42,8 +42,6 @@
+ extern struct mutex registration_lock;
+ extern struct fb_info *registered_fb[FB_MAX];
+ extern int num_registered_fb;
+-struct fb_info *get_fb_info(unsigned int idx);
+-void put_fb_info(struct fb_info *fb_info);
+ 
+ /* fb_procfs.c */
+ #if defined(CONFIG_FB_DEVICE)

@@ -1,0 +1,216 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: bound cluster trials and trace per-core wake
+
+The no-FLZ hardware trace reached successful CPU0 return and unpark but
+the system then stopped responding. Add an optional successful-return
+limit, published before releasing secondaries. Once reached, use coupled
+safe C1 even if C1 was user-disabled to force the diagnostic entry.
+A zero limit preserves normal behavior.
+
+Count and optionally paint each core's C-return and completed idle-cleanup
+milestones in two lower framebuffer rows. Keep these writes outside the
+cache-off assembly and require sufficient framebuffer height when armed.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -131,6 +131,68 @@
+ }
+ 
+ static unsigned long srt_cluster_seen;
++static unsigned int srt_cluster_max_returns;
++static unsigned int srt_cluster_returns;
++static unsigned int srt_cluster_cpu_returns[SRT_CPU_COUNT];
++static unsigned int srt_cluster_cpu_exits[SRT_CPU_COUNT];
++static u8 srt_cluster_cpu_seen[SRT_CPU_COUNT];
++module_param_named(cluster_max_returns, srt_cluster_max_returns, uint, 0600);
++module_param_named(cluster_returns, srt_cluster_returns, uint, 0400);
++module_param_array_named(cluster_cpu_returns, srt_cluster_cpu_returns,
++			 uint, NULL, 0400);
++module_param_array_named(cluster_cpu_exits, srt_cluster_cpu_exits,
++			 uint, NULL, 0400);
++MODULE_PARM_DESC(cluster_max_returns, "Stop cluster entry after this many CPU0 returns; 0=unlimited");
++
++bool tegra_surface_rt_cluster_entry_allowed(void)
++{
++	unsigned int limit = READ_ONCE(srt_cluster_max_returns);
++
++	/* Acquire CPU0's completed-return publication before another entry. */
++	return !limit || smp_load_acquire(&srt_cluster_returns) < limit;
++}
++
++void tegra_surface_rt_cluster_returned(void)
++{
++	/* Called only by CPU0 after cpu_suspend returned through cpu_resume. */
++	if (!srt_idle_ready || srt_idle_request != SRT_IDLE_ON)
++		return;
++	/* Publish the bound before releasing the parked secondary CPUs. */
++	smp_store_release(&srt_cluster_returns,
++			  READ_ONCE(srt_cluster_returns) + 1);
++}
++
++static void srt_screen_cpu_paint(unsigned int cpu, bool exited, u32 color)
++{
++	unsigned int x, y, top = exited ? 272 : 224;
++
++	for (y = top; y < top + 32; y++)
++		for (x = 16 + cpu * 160; x < 144 + cpu * 160; x++)
++			writel_relaxed(color, srt_screen +
++				       y * srt_screen_stride + x);
++	dsb(sy);
++}
++
++void tegra_surface_rt_cluster_cpu_mark(unsigned int cpu, bool exited)
++{
++	static const u32 colors[] = { 0xffff00, 0x0000ff, 0x00ff00, 0xff00ff };
++	unsigned int *counter;
++	u8 bit = exited ? BIT(1) : BIT(0);
++
++	if (!srt_idle_ready || srt_idle_request != SRT_IDLE_ON ||
++	    cpu >= SRT_CPU_COUNT)
++		return;
++	counter = exited ? &srt_cluster_cpu_exits[cpu] :
++			   &srt_cluster_cpu_returns[cpu];
++	WRITE_ONCE(*counter, READ_ONCE(*counter) + 1);
++	/* Acquire the pinned WC mapping before painting each CPU's own cell. */
++	if (!smp_load_acquire(&srt_screen_enabled) ||
++	    (READ_ONCE(srt_cluster_cpu_seen[cpu]) & bit))
++		return;
++	srt_screen_cpu_paint(cpu, exited, colors[cpu]);
++	WRITE_ONCE(srt_cluster_cpu_seen[cpu],
++		   READ_ONCE(srt_cluster_cpu_seen[cpu]) | bit);
++}
+ 
+ void tegra_surface_rt_cluster_mark(unsigned int phase)
+ {
+@@ -198,6 +260,12 @@
+ 		err = -EOPNOTSUPP;
+ 		goto put;
+ 	}
++	if (srt_idle_request == SRT_IDLE_ON &&
++	    (info->var.yres < 304 ||
++	     info->screen_size < 304 * info->fix.line_length)) {
++		err = -EOPNOTSUPP;
++		goto put;
++	}
+ 	/* Do not assume DMA/IOMMU addresses are physical CPU addresses. */
+ 	for (cell = 0; cell < 64; cell++) {
+ 		address = (unsigned long)info->screen_base +
+@@ -234,6 +302,11 @@
+ 	srt_screen_stride = info->fix.line_length / 4;
+ 	for (cell = 0; cell < 8; cell++)
+ 		srt_screen_paint(cell, 0x404040);
++	if (srt_idle_request == SRT_IDLE_ON)
++		for (cell = 0; cell < SRT_CPU_COUNT; cell++) {
++			srt_screen_cpu_paint(cell, false, 0x404040);
++			srt_screen_cpu_paint(cell, true, 0x404040);
++		}
+ 	/* Publish the WC mapping and stride before idle CPUs draw to it. */
+ 	smp_store_release(&srt_screen_enabled, true);
+ 	unlock_fb_info(info);
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -221,16 +221,18 @@
+ 	tegra_surface_rt_cluster_mark(9);
+ 
+ 	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, &tegra_sleep_cpu);
+-	if (!err)
++	if (!err) {
++		tegra_surface_rt_cluster_returned();
+ 		tegra_surface_rt_cluster_mark(5);
+-	else if (err == -EAGAIN)
++	} else if (err == -EAGAIN) {
+ 		tegra_surface_rt_cluster_mark(20);
+-	else if (err == -EIO)
++	} else if (err == -EIO) {
+ 		tegra_surface_rt_cluster_mark(21);
+-	else if (err == -EINTR)
++	} else if (err == -EINTR) {
+ 		tegra_surface_rt_cluster_mark(22);
+-	else
++	} else {
+ 		tegra_surface_rt_cluster_mark(11);
++	}
+ 
+ 	/*
+ 	 * Resume L2 cache if it wasn't re-enabled early during resume,
+diff --git a/drivers/cpuidle/cpuidle-tegra.c b/drivers/cpuidle/cpuidle-tegra.c
+--- a/drivers/cpuidle/cpuidle-tegra.c
++++ b/drivers/cpuidle/cpuidle-tegra.c
+@@ -132,8 +132,11 @@
+ 			tegra_surface_rt_cluster_mark(15);
+ 	}
+ 
+-	if (tegra_surface_rt_efi())
++	if (tegra_surface_rt_efi()) {
++		if (!ret)
++			tegra_surface_rt_cluster_cpu_mark(cpu, false);
+ 		tegra_surface_rt_idle_complete();
++	}
+ 
+ 	return ret;
+ }
+@@ -229,6 +232,8 @@
+ 	cpu_pm_exit();
+ 	tegra_pm_clear_cpu_in_lp2();
+ 	local_fiq_enable();
++	if (index == TEGRA_CC6 && !err)
++		tegra_surface_rt_cluster_cpu_mark(cpu, true);
+ 
+ 	return err ?: index;
+ }
+@@ -258,10 +263,17 @@
+ {
+ 	bool do_rcu = drv->states[index].flags & CPUIDLE_FLAG_RCU_IDLE;
+ 	unsigned int cpu = cpu_logical_map(dev->cpu);
++	bool bounded_fallback = false;
+ 	int ret;
+ 
+ 	index = tegra_cpuidle_adjust_state_index(index, cpu);
+-	if (dev->states_usage[index].disable)
++	if (index == TEGRA_CC6 && tegra_surface_rt_efi() &&
++	    !tegra_surface_rt_cluster_entry_allowed()) {
++		index = TEGRA_C1;
++		bounded_fallback = true;
++	}
++	/* A completed bounded trial may always use the coupled safe state. */
++	if (dev->states_usage[index].disable && !bounded_fallback)
+ 		return -1;
+ 
+ 	if (index == TEGRA_C1) {
+diff --git a/include/soc/tegra/surface-rt-idle.h b/include/soc/tegra/surface-rt-idle.h
+--- a/include/soc/tegra/surface-rt-idle.h
++++ b/include/soc/tegra/surface-rt-idle.h
+@@ -17,6 +17,9 @@
+ int tegra_surface_rt_idle_enter(unsigned long park);
+ void tegra_surface_rt_idle_complete(void);
+ void tegra_surface_rt_cluster_mark(unsigned int phase);
++bool tegra_surface_rt_cluster_entry_allowed(void);
++void tegra_surface_rt_cluster_returned(void);
++void tegra_surface_rt_cluster_cpu_mark(unsigned int cpu, bool exited);
+ #else
+ static inline bool tegra_surface_rt_idle_ready(void)
+ {
+@@ -45,6 +48,19 @@
+ static inline void tegra_surface_rt_cluster_mark(unsigned int phase)
+ {
+ }
++
++static inline bool tegra_surface_rt_cluster_entry_allowed(void)
++{
++	return true;
++}
++
++static inline void tegra_surface_rt_cluster_returned(void)
++{
++}
++
++static inline void tegra_surface_rt_cluster_cpu_mark(unsigned int cpu, bool exited)
++{
++}
+ #endif
+ 
+ #endif

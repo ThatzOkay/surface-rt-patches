@@ -1,0 +1,119 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: surface-rt-idle: count C7 SMC entries, returns and CPU0 ticks on screen
+
+EXPERIMENTAL (srt69), diagnostics for the C7 freeze. With screen_trace on,
+a frozen screen now answers more than the last stage (0x11 is also where
+an idle core rests):
+
+- row 440, one block per CPU1-3: number of times the core entered the SMC
+  (hex, 4 digits)
+- row 480, same blocks: number of SMC returns (wakes). A core whose entry
+  count is one above its return count is asleep in the firmware; a gap
+  that persists while CPU0 keeps ticking is a lost wake
+- row 520, CPU0 block (yellow): CPU0 ticks of a pinned 10 Hz timer. It
+  stops when CPU0 stops, so the three counts give the order in which the
+  cores stopped
+
+The same counters are readable while the machine lives as the root-only
+module parameters c7_smc_in, c7_smc_out and heartbeat. screen_trace now
+also needs 544 framebuffer rows (the Surface RT panel has 768).
+
+IPIs sent to the secondary cores are not counted: that would need a hook
+in arch/arm/kernel/smp.c.
+---
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -12,6 +12,7 @@
+ #include <linux/moduleparam.h>
+ #include <linux/module.h>
+ #include <linux/smp.h>
++#include <linux/timer.h>
+ #include <linux/vmalloc.h>
+ 
+ #include <soc/tegra/surface-rt-idle.h>
+@@ -289,6 +290,48 @@
+ 	srt_screen_cpu_count(cpu, stage, colors[cpu], 393, compact);
+ }
+ 
++static unsigned int srt_c7_smc_in[SRT_CPU_COUNT];
++static unsigned int srt_c7_smc_out[SRT_CPU_COUNT];
++static unsigned int srt_hb_count;
++static struct timer_list srt_hb_timer;
++module_param_array_named(c7_smc_in, srt_c7_smc_in, uint, NULL, 0400);
++module_param_array_named(c7_smc_out, srt_c7_smc_out, uint, NULL, 0400);
++module_param_named(heartbeat, srt_hb_count, uint, 0400);
++MODULE_PARM_DESC(c7_smc_in, "Per-CPU C7 entries into the SMC");
++MODULE_PARM_DESC(c7_smc_out, "Per-CPU C7 SMC returns (wakes)");
++MODULE_PARM_DESC(heartbeat, "CPU0 timer ticks counted at 10 Hz while screen_trace is on");
++
++/* Screen rows 440 and 480: SMC entries and returns of one C7 CPU. */
++static void srt_c7_trace(unsigned int cpu, bool out)
++{
++	static const u32 colors[] = { 0xffff00, 0x0000ff, 0x00ff00, 0xff00ff };
++	unsigned int *counter = out ? &srt_c7_smc_out[cpu] : &srt_c7_smc_in[cpu];
++	unsigned int count = READ_ONCE(*counter) + 1;
++
++	WRITE_ONCE(*counter, count);
++	if (!READ_ONCE(srt_screen_c_writes) ||
++	    !smp_load_acquire(&srt_screen_enabled))
++		return;
++	srt_screen_cpu_count(cpu, count, colors[cpu], out ? 480 : 440, false);
++}
++
++/* Screen row 520: CPU0's own ticks, they stop when CPU0 stops. */
++static void srt_hb_tick(struct timer_list *timer)
++{
++	unsigned int count = READ_ONCE(srt_hb_count) + 1;
++
++	WRITE_ONCE(srt_hb_count, count);
++	srt_screen_cpu_count(0, count, 0xffff00, 520, false);
++	mod_timer(timer, jiffies + HZ / 10);
++}
++
++static void srt_hb_start(void)
++{
++	timer_setup(&srt_hb_timer, srt_hb_tick, TIMER_PINNED);
++	srt_hb_timer.expires = jiffies + HZ / 10;
++	add_timer_on(&srt_hb_timer, 0);
++}
++
+ void tegra_surface_rt_cluster_mark(unsigned int phase)
+ {
+ 	static const u32 colors[] = {
+@@ -357,8 +400,8 @@
+ 		goto put;
+ 	}
+ 	if (srt_idle_request == SRT_IDLE_ON &&
+-	    (info->var.yres < 416 ||
+-	     info->screen_size < 416 * info->fix.line_length)) {
++	    (info->var.yres < 544 ||
++	     info->screen_size < 544 * info->fix.line_length)) {
+ 		err = -EOPNOTSUPP;
+ 		goto put;
+ 	}
+@@ -405,6 +448,7 @@
+ 		}
+ 	/* Publish the WC mapping and stride before idle CPUs draw to it. */
+ 	smp_store_release(&srt_screen_enabled, true);
++	srt_hb_start();
+ 	unlock_fb_info(info);
+ 	return 0;
+ put:
+@@ -833,6 +877,8 @@
+ 			cpu, readl(mailbox + 8), flowctrl_read_cpu_csr(cpu),
+ 			halt, park);
+ 	tegra_surface_rt_cluster_cpu_stage(cpu, 0x11);
++	if (cpu && !park)
++		srt_c7_trace(cpu, false);
+ 	if (cpu) {
+ 		srt_monitor_idle(1, park);
+ 	} else {
+@@ -840,6 +886,8 @@
+ 		tegra_surface_rt_idle_cpu0(srt_flush_outer);
+ 	}
+ 	tegra_surface_rt_cluster_cpu_stage(cpu, 0x12);
++	if (cpu && !park)
++		srt_c7_trace(cpu, true);
+ 	if (debug)
+ 		pr_info("CPU%u SMC returned without reset\n", cpu);
+ 	return -EINTR;

@@ -1,0 +1,59 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: mark saved CPU register restoration
+
+Narrow the observed interval after saved-context selection and before
+MMU enable. Mark Cortex-A9 entry, ARMv7 entry, loaded context words and
+restored translation registers using the already armed physical stripe.
+
+Preserve the context pointer and PGD at entry. After all context words
+are loaded, use only r0, r2-r4, ip and lr as scratch, leaving r1 and
+r5-r11 live. Reset ip before its original TLB-invalidate use.
+The default unarmed path makes no framebuffer stores.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mm/proc-v7.S b/arch/arm/mm/proc-v7.S
+--- a/arch/arm/mm/proc-v7.S
++++ b/arch/arm/mm/proc-v7.S
+@@ -16,6 +16,7 @@
+ #include <asm/hwcap.h>
+ #include <asm/pgtable-hwdef.h>
+ #include <asm/page.h>
++#include <asm/surface-rt-idle-trace.h>
+ 
+ #include "proc-macros.S"
+ 
+@@ -155,6 +156,7 @@
+ SYM_FUNC_END(cpu_v7_do_suspend)
+ 
+ SYM_TYPED_FUNC_START(cpu_v7_do_resume)
++	srt_resume_mark 0xffff00, r2, r3, r4, r5, r6, r7
+ 	mov	ip, #0
+ 	mcr	p15, 0, ip, c7, c5, 0	@ invalidate I cache
+ 	mcr	p15, 0, ip, c13, c0, 1	@ set reserved context ID
+@@ -162,6 +164,9 @@
+ 	mcr	p15, 0, r4, c13, c0, 0	@ FCSE/PID
+ 	mcr	p15, 0, r5, c13, c0, 3	@ User r/o thread ID
+ 	ldmia	r0, {r5 - r11}
++	/* r1 and r5-r11 are live; context loads are now complete. */
++	srt_resume_mark 0xff0000, r0, r2, r3, r4, ip, lr
++	mov	ip, #0
+ #ifdef CONFIG_MMU
+ 	mcr	p15, 0, ip, c8, c7, 0	@ invalidate TLBs
+ 	mcr	p15, 0, r6, c3, c0, 0	@ Domain ID
+@@ -180,6 +185,7 @@
+ 	mcr	p15, 0, r4, c10, c2, 0	@ write PRRR
+ 	mcr	p15, 0, r5, c10, c2, 1	@ write NMRR
+ #endif	/* CONFIG_MMU */
++	srt_resume_mark 0x000000, r0, r2, r3, r4, ip, lr
+ 	mrc	p15, 0, r4, c1, c0, 1	@ Read Auxiliary control register
+ 	teq	r4, r9			@ Is it already set?
+ 	mcrne	p15, 0, r9, c1, c0, 1	@ No, so write it
+@@ -204,6 +210,7 @@
+ SYM_FUNC_END(cpu_ca9mp_do_suspend)
+ 
+ SYM_TYPED_FUNC_START(cpu_ca9mp_do_resume)
++	srt_resume_mark 0x00ffff, r2, r3, r4, r5, r6, r7
+ 	ldmia	r0!, {r4 - r5}
+ 	mrc	p15, 0, r10, c15, c0, 1		@ Read Diagnostic register
+ 	teq	r4, r10				@ Already restored?

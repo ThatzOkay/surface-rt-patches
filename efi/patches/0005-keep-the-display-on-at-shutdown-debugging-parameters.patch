@@ -1,0 +1,72 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] drm/grate, pwm_bl, panel-simple: add keep-on-at-shutdown debug parameters
+
+Three boolean module parameters that skip the display, backlight and panel
+shutdown, so the last kernel messages of a shutdown stay on the screen.
+Use them with initcall_debug, which prints each device before its shutdown
+hook runs:
+
+  tegra_drm.keep_display_on_shutdown=1
+  pwm_bl.keep_on_shutdown=1
+  panel_simple.keep_on_shutdown=1
+
+All default to off. For debugging only.
+
+---
+--- a/drivers/gpu/drm/grate/drm.c
++++ b/drivers/gpu/drm/grate/drm.c
+@@ -639,8 +639,18 @@
+ 	return 0;
+ }
+ 
++static bool keep_display_on_shutdown;
++module_param(keep_display_on_shutdown, bool, 0444);
++MODULE_PARM_DESC(keep_display_on_shutdown,
++		 "Do not disable the display at shutdown, so that the final kernel messages stay visible (debugging)");
++
+ static void host1x_drm_shutdown(struct host1x_device *dev)
+ {
++	if (keep_display_on_shutdown) {
++		dev_info(&dev->dev, "keeping the display on at shutdown\n");
++		return;
++	}
++
+ 	drm_atomic_helper_shutdown(dev_get_drvdata(&dev->dev));
+ }
+ 
+--- a/drivers/video/backlight/pwm_bl.c
++++ b/drivers/video/backlight/pwm_bl.c
+@@ -629,8 +629,15 @@
+ 		pb->exit(&pdev->dev);
+ }
+ 
++static bool keep_on_shutdown;
++module_param(keep_on_shutdown, bool, 0444);
++MODULE_PARM_DESC(keep_on_shutdown, "Leave the backlight on at shutdown (debugging)");
++
+ static void pwm_backlight_shutdown(struct platform_device *pdev)
+ {
++	if (keep_on_shutdown)
++		return;
++
+ 	struct backlight_device *bl = platform_get_drvdata(pdev);
+ 	struct pwm_bl_data *pb = bl_get_data(bl);
+ 	struct pwm_state state;
+--- a/drivers/gpu/drm/panel/panel-simple.c
++++ b/drivers/gpu/drm/panel/panel-simple.c
+@@ -751,8 +751,15 @@
+ 	return ERR_PTR(err);
+ }
+ 
++static bool keep_on_shutdown;
++module_param(keep_on_shutdown, bool, 0444);
++MODULE_PARM_DESC(keep_on_shutdown, "Leave the panel on at shutdown (debugging)");
++
+ static void panel_simple_shutdown(struct device *dev)
+ {
++	if (keep_on_shutdown)
++		return;
++
+ 	struct panel_simple *panel = dev_get_drvdata(dev);
+ 
+ 	/*

@@ -1,0 +1,104 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: add compact live cluster stage display
+
+Repeated trials still lose responsiveness without full C-side painting.
+Offer a two-digit unscaled stage display independent of the regular
+screen writers. Each update writes 70 pixels instead of 560, preserving
+the stage location while reducing diagnostic work. Default off retains
+existing behavior. Counters remain readable without painting their rows.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -96,6 +96,9 @@
+ static bool srt_screen_enabled;
+ static bool srt_screen_c_writes = true;
+ static bool srt_stage_barrier;
++static bool srt_stage_compact;
++module_param_named(stage_compact, srt_stage_compact, bool, 0600);
++MODULE_PARM_DESC(stage_compact, "Draw only two small stage digits when C tracing is off");
+ module_param_named(stage_barrier, srt_stage_barrier, bool, 0600);
+ MODULE_PARM_DESC(stage_barrier, "Diagnostic full-system barrier at live cluster stages");
+ module_param_named(screen_c_writes, srt_screen_c_writes, bool, 0600);
+@@ -182,7 +185,8 @@
+ 
+ /* Four hexadecimal digits remain readable after repeated cluster entries. */
+ static void srt_screen_cpu_count(unsigned int cpu,
+-				 unsigned int count, u32 color, unsigned int top)
++				 unsigned int count, u32 color, unsigned int top,
++				 bool compact)
+ {
+ 	static const u8 digits[16][7] = {
+ 		{ 14, 17, 19, 21, 25, 17, 14 },
+@@ -203,19 +207,21 @@
+ 		{ 31, 16, 16, 30, 16, 16, 16 },
+ 	};
+ 	unsigned int digit, x, y, left = 52 + cpu * 160;
++	unsigned int shift = compact ? 0 : 1, nr_digits = compact ? 2 : 4;
+ 	u32 ink = cpu == 1 || cpu == 3 ? 0xffffff : 0;
+ 
+-	for (digit = 0; digit < 4; digit++) {
+-		unsigned int value = (count >> (12 - digit * 4)) & 15;
+-
+-		for (y = 0; y < 14; y++) {
+-			for (x = 0; x < 10; x++) {
+-				u32 pixel = digits[value][y / 2] & BIT(4 - x / 2) ?
++	for (digit = 0; digit < nr_digits; digit++) {
++		unsigned int value = (count >> ((nr_digits - 1 - digit) * 4)) & 15;
++
++		for (y = 0; y < (7U << shift); y++) {
++			for (x = 0; x < (5U << shift); x++) {
++				u32 pixel = digits[value][y >> shift] &
++				    BIT(4 - (x >> shift)) ?
+ 					    ink : color;
+ 
+ 				writel_relaxed(pixel, srt_screen +
+ 					       (top + y) * srt_screen_stride +
+-					       left + digit * 14 + x);
++					       left + digit * (7U << shift) + x);
+ 			}
+ 		}
+ 	}
+@@ -246,7 +252,7 @@
+ 			   READ_ONCE(srt_cluster_cpu_seen[cpu]) | bit);
+ 	}
+ 	srt_screen_cpu_count(cpu, count, colors[cpu],
+-			     exited ? 281 : 233);
++			     exited ? 281 : 233, false);
+ }
+ 
+ static unsigned int srt_cluster_cpu_stage[SRT_CPU_COUNT];
+@@ -258,6 +264,7 @@
+ {
+ 	static const u32 colors[] = { 0xffff00, 0x0000ff, 0x00ff00, 0xff00ff };
+ 	unsigned int x, y;
++	bool compact;
+ 
+ 	if (!srt_idle_ready || srt_idle_request != SRT_IDLE_ON ||
+ 	    cpu >= SRT_CPU_COUNT || stage > 255)
+@@ -266,9 +273,11 @@
+ 	/* Isolate ordering from framebuffer stores; never enabled by default. */
+ 	if (READ_ONCE(srt_stage_barrier))
+ 		dsb(sy);
+-	/* Acquire the WC mapping pinned by the explicit diagnostic setter. */
+-	if (!READ_ONCE(srt_screen_c_writes) ||
+-	    !smp_load_acquire(&srt_screen_enabled))
++	compact = READ_ONCE(srt_stage_compact);
++	if (!READ_ONCE(srt_screen_c_writes) && !compact)
++		return;
++	/* Pair with the setter publishing the pinned WC mapping and stride. */
++	if (!smp_load_acquire(&srt_screen_enabled))
+ 		return;
+ 	if (!srt_cluster_stage_seen[cpu]) {
+ 		for (y = 384; y < 416; y++)
+@@ -277,7 +286,7 @@
+ 					       y * srt_screen_stride + x);
+ 		srt_cluster_stage_seen[cpu] = true;
+ 	}
+-	srt_screen_cpu_count(cpu, stage, colors[cpu], 393);
++	srt_screen_cpu_count(cpu, stage, colors[cpu], 393, compact);
+ }
+ 
+ void tegra_surface_rt_cluster_mark(unsigned int phase)

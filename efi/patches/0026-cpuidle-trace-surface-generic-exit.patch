@@ -1,0 +1,113 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] cpuidle: trace Surface EFI exit beyond driver cleanup
+
+The compact display stops at driver cleanup on every core while the
+system loses responsiveness. Add Surface-only coupled-state markers
+around generic idle exit, timer broadcast restoration, coupled ready
+bookkeeping and IRQ enable. Other builds compile the hooks out; runtime
+hooks require the validated Surface cluster mode.
+
+Keep all idle decisions and power operations unchanged. These temporary
+markers diagnose the exit path and are not a production fix.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/drivers/cpuidle/cpuidle.h b/drivers/cpuidle/cpuidle.h
+--- a/drivers/cpuidle/cpuidle.h
++++ b/drivers/cpuidle/cpuidle.h
+@@ -5,6 +5,26 @@
+ 
+ #ifndef __DRIVER_CPUIDLE_H
+ #define __DRIVER_CPUIDLE_H
++
++/* Temporary Surface EFI diagnostics; other builds compile these out. */
++#if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
++#include <soc/tegra/surface-rt-idle.h>
++
++static inline void cpuidle_srt_stage(struct cpuidle_device *dev,
++				     struct cpuidle_driver *drv,
++				     int index, unsigned int stage)
++{
++	if ((drv->states[index].flags & CPUIDLE_FLAG_COUPLED) &&
++	    tegra_surface_rt_cluster_idle_ready())
++		tegra_surface_rt_cluster_cpu_stage(dev->cpu, stage);
++}
++#else
++static inline void cpuidle_srt_stage(struct cpuidle_device *dev,
++				     struct cpuidle_driver *drv,
++				     int index, unsigned int stage)
++{
++}
++#endif
+ 
+ /* For internal use only */
+ extern char param_governor[];
+diff --git a/drivers/cpuidle/cpuidle.c b/drivers/cpuidle/cpuidle.c
+--- a/drivers/cpuidle/cpuidle.c
++++ b/drivers/cpuidle/cpuidle.c
+@@ -268,6 +268,7 @@
+ 	 * functions called within the RCU-idle region.
+ 	 */
+ 	entered_state = target_state->enter(dev, drv, index);
++	cpuidle_srt_stage(dev, drv, index, 0x30);
+ 
+ 	if (WARN_ONCE(!irqs_disabled(), "%ps leaked IRQ state", target_state->enter))
+ 		raw_local_irq_disable();
+@@ -277,6 +278,7 @@
+ 		ct_cpuidle_exit();
+ 	}
+ 	start_critical_timings();
++	cpuidle_srt_stage(dev, drv, index, 0x31);
+ 
+ 	sched_clock_idle_wakeup_event();
+ 	time_end = ns_to_ktime(local_clock_noinstr());
+@@ -285,8 +287,10 @@
+ 	/* The cpu is no longer idle or about to enter idle. */
+ 	sched_idle_set_state(NULL);
+ 
++	cpuidle_srt_stage(dev, drv, index, 0x32);
+ 	if (broadcast)
+ 		tick_broadcast_exit();
++	cpuidle_srt_stage(dev, drv, index, 0x33);
+ 
+ 	if (!cpuidle_state_is_coupled(drv, index))
+ 		local_irq_enable();
+@@ -338,6 +342,7 @@
+ 		dev->states_usage[index].rejected++;
+ 	}
+ 
++	cpuidle_srt_stage(dev, drv, index, 0x34);
+ 	instrumentation_end();
+ 
+ 	return entered_state;
+diff --git a/drivers/cpuidle/coupled.c b/drivers/cpuidle/coupled.c
+--- a/drivers/cpuidle/coupled.c
++++ b/drivers/cpuidle/coupled.c
+@@ -587,7 +587,9 @@
+ 	/* all cpus have acked the coupled state */
+ 	next_state = cpuidle_coupled_get_state(dev, coupled);
+ 
++	cpuidle_srt_stage(dev, drv, next_state, 0x40);
+ 	entered_state = cpuidle_enter_state(dev, drv, next_state);
++	cpuidle_srt_stage(dev, drv, next_state, 0x41);
+ 
+ 	cpuidle_coupled_set_done(dev->cpu, coupled);
+ 
+@@ -606,7 +608,9 @@
+ 	 * interrupts disabled, but won't cause problems for drivers that
+ 	 * exit with interrupts enabled.
+ 	 */
++	cpuidle_srt_stage(dev, drv, next_state, 0x42);
+ 	local_irq_enable();
++	cpuidle_srt_stage(dev, drv, next_state, 0x43);
+ 
+ 	/*
+ 	 * Wait until all coupled cpus have exited idle.  There is no risk that
+@@ -616,6 +620,7 @@
+ 	while (!cpuidle_coupled_no_cpus_ready(coupled))
+ 		cpu_relax();
+ 
++	cpuidle_srt_stage(dev, drv, next_state, 0x44);
+ 	return entered_state;
+ }
+ 

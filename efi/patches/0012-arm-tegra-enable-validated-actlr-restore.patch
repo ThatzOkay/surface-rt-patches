@@ -1,0 +1,57 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] ARM: tegra: enable ACTLR restore after firmware validation
+
+Secondary C7 power-off, normal wake-up and dirty-memory checks now pass
+on all three secondary CPUs with the firmware ACTLR restore. Remove its
+framebuffer dependency: publish a cache-cleaned flag only after all Surface
+firmware and mailbox checks pass. Leave other boards and failed validation
+on the native restore path. No screen setup is needed for normal idle.
+
+Checked by cross-build and strict original-firmware instruction replay
+with shared ACTLR permissions, both with and without the validation flag.
+
+Signed-off-by: Kayori <thatzokay@proton.me>
+---
+diff --git a/arch/arm/mm/proc-v7.S b/arch/arm/mm/proc-v7.S
+--- a/arch/arm/mm/proc-v7.S
++++ b/arch/arm/mm/proc-v7.S
+@@ -192,7 +192,7 @@
+ #if defined(CONFIG_ARCH_TEGRA_3x_SOC) && defined(CONFIG_PM_SLEEP)
+ 	/*
+ 	 * Surface EFI resets shared ACTLR.FLZ but may deny NS ACTLR writes.
+-	 * Only the explicitly armed diagnostic uses the verified (2,4) service.
++	 * Only validated Surface firmware uses the verified (2,4) service.
+ 	 * TTBRs are installed; r0-r4/ip/lr are scratch, r5-r11 stay live.
+ 	 */
+ 	eor	r2, r4, r9
+@@ -200,7 +200,7 @@
+ 	bne	.Lv7_actlr_write
+ 	tst	r9, #8
+ 	beq	.Lv7_actlr_write
+-	adr_l	r2, tegra_srt_resume_screen_rows
++	adr_l	r2, tegra_srt_actlr_restore
+ 	ldr	r2, [r2]
+ 	cmp	r2, #0
+ 	beq	.Lv7_actlr_write
+diff --git a/arch/arm/mach-tegra/surface-rt-idle.c b/arch/arm/mach-tegra/surface-rt-idle.c
+--- a/arch/arm/mach-tegra/surface-rt-idle.c
++++ b/arch/arm/mach-tegra/surface-rt-idle.c
+@@ -61,6 +61,8 @@
+ static void __iomem *srt_mailboxes[SRT_CPU_COUNT];
+ static bool srt_mailbox_armed[SRT_CPU_COUNT];
+ static bool srt_idle_ready;
++/* Read with caches off; enable only after the complete firmware ABI check. */
++u32 tegra_srt_actlr_restore __cacheline_aligned;
+ static bool srt_idle_defer;
+ /* Deferred boots stop before hardware entry until explicitly advanced. */
+ static unsigned int srt_entry_stage;
+@@ -708,6 +710,9 @@
+ 		pr_info("mailbox ABI matches; probe only, deep idle remains disabled\n");
+ 		goto unmap;
+ 	}
++	sync_cache_w(&tegra_srt_actlr_trace);
++	tegra_srt_actlr_restore = 1;
++	sync_cache_w(&tegra_srt_actlr_restore);
+ 	srt_idle_ready = true;
+ 	if (srt_idle_request == SRT_IDLE_CORES)
+ 		pr_info("experimental secondary C7 available; CPU0 stays in C1\n");
