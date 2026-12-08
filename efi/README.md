@@ -21,7 +21,7 @@ filesystem are still needed, and the Windows boot files and firmware are not tou
 
 Kernel target: [libre-tegra/linux](https://codeberg.org/libre-tegra/linux) `v7.0.1-stable`
 (`bfffc6d6656e87f3de3aa4c09d852849081ef088`). Apply the kernel patches in `../patches/` first, then
-the ones in `patches/` here in numeric order, with `patch -p1`. The numbering is local to this EFI
+the ones in `patches/` here in numeric order (there is no `0003` or `0004` file, see the table), with `patch -p1`. The numbering is local to this EFI
 series. `0031` and `0032` apply on top of `0030` (checked with `patch --fuzz=0`). Two more fixes that the EFI boot needs but that are not EFI-specific, the grate job-count fix and the sdhci UHS fix, are in the root series as `../patches/0038` and `0039`.
 
 `tegra30-microsoft-surface-rt-efi.dts` is the resulting EFI devicetree (after `0001`, `0006` and
@@ -34,8 +34,7 @@ so the patches, not this copy, are what to apply.
 |---|---|---|
 | `0001` | EFI devicetree: drop the obsolete DT memory cap (the EFI map decides), add PL310 prefetch properties and the GPIO-function / WLAN-wake adjustments from the Arch Surface RT project. No guessed reservations or SMCs. | in the tested builds |
 | `0002` | Trusted Foundations: zero-initialize the platform data so other boards cannot pick the Surface firmware operations at random. | in the tested builds |
-| `0003` | DRM: arm connector hotplug detection once the connectors exist (HDMI status did not follow the cable). | checked on the tablet |
-| `0004` | tps65910: keep the external control of always-on rails at shutdown (releasing EN1 on `vddctrl` hung the power-off). Credit: jberclaz. | checked on the tablet |
+| `0003`, `0004` | Not repeated here: they are the root series' `../patches/0033` (DRM connector hotplug detection, HDMI status did not follow the cable) and `../patches/0032` (tps65910 keeps the external control of always-on rails at shutdown; credit: jberclaz). The numbers are kept so the rest of the series keeps its numbering. | in the root series |
 | `0005` | Debugging only: boot parameters that keep display, backlight and panel on at shutdown. | debug |
 | `0006`-`0029` | `surface-rt-idle`: CPU idle on the stock EFI firmware (C7 on cpu1-3, CC6 for the whole cluster), the parking-mailbox resume, the DT change that restores the board's LP2 timings (`nvidia,suspend-mode`), the ACTLR.FLZ restore through the secure SMC, L2 shutdown handed to the firmware's idle service, and a long trail of screen checkpoints and opt-in diagnostics (`screen_trace`, `stage_barrier`, `stage_compact`, `l2_pre_disable`, `srt_poke_retry`, ...). | **experimental**, off by default |
 | `0030` | Devicetree: disable the unused Cortex-A9 TWD timer, which removes a synchronous DVFS notifier cross-call during cluster idle. | experimental |
