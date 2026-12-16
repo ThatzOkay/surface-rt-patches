@@ -1,0 +1,349 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] drm/grate: gr3d: raise the clock to 600 MHz while jobs run
+
+The clock driver starts the two 3D clocks ("3d" and "3d2") at 300 MHz from
+PLL_C (clk-tegra30.c) and nothing changed them afterwards: the OPP table of
+the GR3D, with the core voltage each rate needs, was only used to vote the
+voltage of the boot rate. The commented-out gr3d_set_opp() helper is
+removed; it is replaced as follows.
+
+A job now raises both clocks before it runs and a delayed work lowers them
+again once the GPU has been idle:
+
+ * gr3d_boost_mhz (module parameter, default 600, 0 = no boost) is the
+   rate while jobs run.
+ * gr3d_boost_idle_ms (default 1000) is the idle time before the clocks go
+   back to the boot rate. The work only acts on a runtime-suspended
+   device (the autosuspend delay is 200 ms); a device that is still active
+   has a job on it and the work looks again later.
+ * gr3d_rate_mhz (module parameter, default 0) holds one rate at all times
+   and overrides the policy, for measurements.
+
+The two clocks are integer dividers behind a mux (PLL_M, PLL_C, PLL_P,
+PLL_A) and the clock core does not reparent them, so the parent is set
+here. Only the rates that need no PLL to be retuned are used: PLL_P at
+408 MHz and PLL_C at 600 MHz (retuning PLL_C would move host1x and the
+other users). The request is rounded down to one of those, and only if the
+OPP table of the SoC (filtered by the speedo id, 2 on the Surface RT) has
+it. dev_pm_opp_set_rate() moves the first clock and the core voltage; the
+parent and "3d2" are set around it, after the voltage when the rate goes
+up and before it when it goes down, so neither clock runs above the
+voltage. A mutex orders the changes.
+
+Measured on the tablet (grate-shader-time, a 1334x481 draw of the shader
+of a rounded textured quad of a gpui application):
+
+                          300 MHz    600 MHz
+   20 chained MAD          16.7 ms    12.1 ms
+   rounded-quad shader     16.7 ms    13.0 ms
+   plain textured quad      1.3 ms     1.3 ms
+
+Part of the draw time does not follow the clock. 408 MHz gave no
+improvement (17.0 ms) and has not been explained. With the policy on, the
+clock sat at 600 MHz in 25 of 30 samples taken while the application ran,
+the regulator at 1350 mV; at idle it is 300 MHz at 1300 mV. In the
+application the wait for the GPU at present fell from about 42 ms to
+about 18 ms per frame. No GPU timeout or reset was logged with the policy
+on. Three samples showed 600 MHz at 1300 mV, which I read as the ramp
+down (the clock drops before the voltage); the voltage was not logged at
+each change, so a lag on the way up is not excluded.
+
+---
+--- a/drivers/gpu/drm/grate/gr3d.c
++++ b/drivers/gpu/drm/grate/gr3d.c
+@@ -9,12 +9,14 @@
+ #include <linux/host1x-grate.h>
+ #include <linux/iommu.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
++#include <linux/workqueue.h>
+ 
+ #include <drm/gpu_scheduler.h>
+ 
+@@ -60,6 +62,10 @@
+ 	unsigned int nresets;
+ 	struct dev_pm_domain_list *pd_list;
+ 
++	/* the clock rate follows the load, see gr3d_apply_rate() */
++	struct mutex rate_lock;
++	struct delayed_work boost_work;
++
+ 	DECLARE_BITMAP(addr_regs, GR3D_NUM_REGS);
+ };
+ 
+@@ -351,6 +357,194 @@
+ 	return 0;
+ }
+ 
++/*
++ * The clock driver starts both 3D clocks at 300 MHz from PLL_C (clk-tegra30.c)
++ * and nothing changes them: the OPP table of the GR3D, with the core voltage
++ * it needs, was never used. gr3d_rate_mhz holds a rate at all times; 0 lets
++ * the clock follow the load (gr3d_boost_mhz below).
++ *
++ * "3d" and "3d2" are integer dividers behind a mux (PLL_M, PLL_C, PLL_P,
++ * PLL_A), and the clock core does not reparent them, so a rate that PLL_C
++ * cannot divide to is rounded down without an error (408 MHz came out as
++ * 300 MHz). The rates that need no PLL to be retuned are PLL_P, 408 MHz, and
++ * PLL_C, 600 MHz. Retuning PLL_C would move host1x and the other users of it.
++ * The request is rounded down to one of those, and only if the OPP table of
++ * this SoC (filtered by the speedo id) has it.
++ */
++static unsigned int gr3d_rate_mhz;
++module_param(gr3d_rate_mhz, uint, 0644);
++MODULE_PARM_DESC(gr3d_rate_mhz,
++		 "GR3D clock in MHz, rounded down to 408 or 600, held at all times; 0 = follow the load (gr3d_boost_mhz)");
++
++/*
++ * The policy: a job raises the clock to gr3d_boost_mhz before it runs, and the
++ * clock goes back to the boot rate (and its lower core voltage) once the GPU
++ * has been idle for gr3d_boost_idle_ms. The OPP voltage goes up before the
++ * clock and down after it, see gr3d_apply_rate().
++ */
++static unsigned int gr3d_boost_mhz = 600;
++module_param(gr3d_boost_mhz, uint, 0644);
++MODULE_PARM_DESC(gr3d_boost_mhz,
++		 "GR3D clock in MHz while jobs run, rounded down to 408 or 600; 0 = no boost");
++
++static unsigned int gr3d_boost_idle_ms = 1000;
++module_param(gr3d_boost_idle_ms, uint, 0644);
++MODULE_PARM_DESC(gr3d_boost_idle_ms,
++		 "idle time in ms before the GR3D clock goes back to the boot rate");
++
++#define GR3D_BOOT_RATE		300000000UL
++
++static const struct {
++	const char *parent;
++	unsigned long rate;
++} gr3d_rates[] = {
++	{ "pll_c", 600000000UL },
++	{ "pll_p", 408000000UL },
++};
++
++/*
++ * dev_pm_opp_set_rate() moves the first clock and the voltage that goes with
++ * the OPP; the parent and "3d2" are done here: after the voltage when the
++ * rate goes up, before it when it goes down, so neither clock runs above the
++ * voltage.
++ */
++static int gr3d_set_clocks(struct gr3d *gr3d, struct device *dev,
++			   struct clk *parent, unsigned long rate)
++{
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < gr3d->nclocks; i++) {
++		struct clk *clk = gr3d->clocks[i].clk;
++
++		if (clk_get_parent(clk) != parent) {
++			err = clk_set_parent(clk, parent);
++			if (err) {
++				dev_err(dev, "failed to reparent %s: %d\n",
++					gr3d->clocks[i].id, err);
++				return err;
++			}
++		}
++
++		err = clk_set_rate(clk, rate);
++		if (err) {
++			dev_err(dev, "failed to set %s to %lu Hz: %d\n",
++				gr3d->clocks[i].id, rate, err);
++			return err;
++		}
++	}
++
++	return 0;
++}
++
++static void gr3d_apply_rate_locked(struct gr3d *gr3d, struct device *dev,
++				   unsigned int mhz)
++{
++	unsigned long want = (unsigned long)mhz * 1000000UL;
++	unsigned long rate = 0, old;
++	struct clk *parent;
++	unsigned int i;
++	int err;
++
++	if (gr3d->nclocks < 1)
++		return;
++
++	old = clk_get_rate(gr3d->clocks[0].clk);
++
++	if (!want) {
++		/* back to the boot rate if a rate had been set */
++		if (old == GR3D_BOOT_RATE)
++			return;
++		parent = clk_get(NULL, "pll_c");
++		if (IS_ERR(parent))
++			return;
++		if (!gr3d_set_clocks(gr3d, dev, parent, GR3D_BOOT_RATE)) {
++			/* the voltage vote of the boot rate */
++			dev_pm_opp_set_rate(dev, GR3D_BOOT_RATE);
++			dev_info(dev, "GR3D rate %lu -> %lu Hz\n", old,
++				 GR3D_BOOT_RATE);
++		}
++		clk_put(parent);
++		return;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(gr3d_rates); i++) {
++		struct dev_pm_opp *opp;
++
++		if (gr3d_rates[i].rate > want || gr3d_rates[i].rate <= rate)
++			continue;
++		opp = dev_pm_opp_find_freq_exact(dev, gr3d_rates[i].rate, true);
++		if (IS_ERR(opp))
++			continue;
++		dev_pm_opp_put(opp);
++		rate = gr3d_rates[i].rate;
++		parent = clk_get(NULL, gr3d_rates[i].parent);
++		if (IS_ERR(parent))
++			rate = 0;
++		else
++			clk_put(parent);
++	}
++
++	if (!rate) {
++		dev_warn_once(dev, "no usable GR3D rate up to %u MHz\n", mhz);
++		return;
++	}
++	if (rate == old)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(gr3d_rates); i++)
++		if (gr3d_rates[i].rate == rate)
++			break;
++	parent = clk_get(NULL, gr3d_rates[i].parent);
++	if (IS_ERR(parent))
++		return;
++
++	if (rate > old) {
++		err = dev_pm_opp_set_rate(dev, rate);
++		if (err) {
++			dev_err(dev, "failed to set the voltage for %lu Hz: %d\n",
++				rate, err);
++			goto put;
++		}
++		err = gr3d_set_clocks(gr3d, dev, parent, rate);
++	} else {
++		err = gr3d_set_clocks(gr3d, dev, parent, rate);
++		if (!err)
++			err = dev_pm_opp_set_rate(dev, rate);
++	}
++
++	if (!err)
++		dev_info(dev, "GR3D rate %lu -> %lu Hz\n", old, rate);
++put:
++	clk_put(parent);
++}
++
++static void gr3d_apply_rate(struct gr3d *gr3d, struct device *dev,
++			    unsigned int mhz)
++{
++	mutex_lock(&gr3d->rate_lock);
++	gr3d_apply_rate_locked(gr3d, dev, mhz);
++	mutex_unlock(&gr3d->rate_lock);
++}
++
++/* back to the boot rate when nothing has run for a while */
++static void gr3d_boost_work(struct work_struct *work)
++{
++	struct gr3d *gr3d = container_of(to_delayed_work(work), struct gr3d,
++					 boost_work);
++	struct device *dev = gr3d->client.base.dev;
++
++	/* the autosuspend delay is shorter than the idle time: a device that
++	 * is still active has a job on it, look again later */
++	if (!pm_runtime_suspended(dev)) {
++		schedule_delayed_work(&gr3d->boost_work,
++				      msecs_to_jiffies(gr3d_boost_idle_ms));
++		return;
++	}
++
++	gr3d_apply_rate(gr3d, dev, 0);
++}
++
+ static int
+ gr3d_prepare_job(struct tegra_drm_client *client, struct tegra_drm_job *job)
+ {
+@@ -361,6 +555,15 @@
+ 	if (err < 0)
+ 		return err;
+ 
++	if (gr3d_rate_mhz) {
++		gr3d_apply_rate(gr3d, client->base.dev, gr3d_rate_mhz);
++	} else {
++		gr3d_apply_rate(gr3d, client->base.dev, gr3d_boost_mhz);
++		if (gr3d_boost_mhz)
++			mod_delayed_work(system_wq, &gr3d->boost_work,
++					 msecs_to_jiffies(gr3d_boost_idle_ms));
++	}
++
+ 	host1x_job_add_init_gather(&job->base, &gr3d->init_gather);
+ 
+ 	return 0;
+@@ -510,30 +713,6 @@
+ 	return 0;
+ }
+ 
+-// static int gr3d_set_opp(struct dev_pm_set_opp_data *data)
+-// {
+-// 	struct gr3d *gr3d = dev_get_drvdata(data->dev);
+-// 	unsigned int i;
+-// 	int err;
+-//
+-// 	for (i = 0; i < gr3d->nclocks; i++) {
+-// 		err = clk_set_rate(gr3d->clocks[i].clk, data->new_opp.rate);
+-// 		if (err) {
+-// 			dev_err(data->dev, "failed to set %s rate to %lu: %d\n",
+-// 				gr3d->clocks[i].id, data->new_opp.rate, err);
+-// 			goto restore;
+-// 		}
+-// 	}
+-//
+-// 	return 0;
+-//
+-// restore:
+-// 	while (i--)
+-// 		clk_set_rate(gr3d->clocks[i].clk, data->old_opp.rate);
+-//
+-// 	return err;
+-// }
+-
+ static int gr3d_get_clocks(struct device *dev, struct gr3d *gr3d)
+ {
+ 	int err;
+@@ -588,6 +767,8 @@
+ 		return -ENOMEM;
+ 
+ 	platform_set_drvdata(pdev, gr3d);
++	mutex_init(&gr3d->rate_lock);
++	INIT_DELAYED_WORK(&gr3d->boost_work, gr3d_boost_work);
+ 
+ 	gr3d->soc = of_device_get_match_data(&pdev->dev);
+ 
+@@ -620,10 +801,6 @@
+ 	gr3d->client.num_regs = GR3D_NUM_REGS;
+ 	gr3d->client.pipe = TEGRA_DRM_PIPE_3D;
+ 
+-// 	err = devm_pm_opp_register_set_opp_helper(&pdev->dev, gr3d_set_opp);
+-// 	if (err)
+-// 		return err;
+-
+ 	err = devm_tegra_core_dev_init_opp_table_common(&pdev->dev);
+ 	if (err)
+ 		return err;
+@@ -642,6 +819,7 @@
+ {
+ 	struct gr3d *gr3d = platform_get_drvdata(pdev);
+ 
++	cancel_delayed_work_sync(&gr3d->boost_work);
+ 	host1x_client_unregister(&gr3d->client.base);
+ }
+ 
