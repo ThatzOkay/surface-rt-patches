@@ -1,0 +1,288 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] drm/grate: attach reservation fences to classic submit jobs
+
+The classic submit ioctl attaches no fence to the buffers a job uses, so
+nothing outside the submitting process can wait for it. The Mesa driver
+therefore waits on the CPU before it hands a buffer to the compositor or
+the display.
+
+For every buffer a job relocates, make the job wait for the buffer's
+existing fences and add the job's fence to its reservation object.
+Userspace can mark a relocation whose target the GPU only reads with
+bit 0 of the reloc's pad word; an unmarked target counts as written, so
+an older userspace stays safe.
+
+A Mesa driver that no longer waits (patches/mesa/0087) needs this patch:
+without it unfinished frames reach the screen.
+
+Checked: builds without warnings; booted on a Surface RT, desktop up, no
+kernel errors or GPU timeouts.
+
+---
+--- a/drivers/gpu/drm/grate/uapi/job_v1.c
++++ b/drivers/gpu/drm/grate/uapi/job_v1.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ 
+ #include <linux/bitops.h>
++#include <linux/dma-resv.h>
+ 
+ #include <drm/drm_print.h>
+ 
+@@ -15,11 +16,15 @@
+ #define JOB_DEV_ERROR(dev, fmt, args...) \
+ 	DRM_DEV_ERROR_RATELIMITED(dev, fmt " (%s)\n", ##args, job->task_name)
+ 
++/* userspace marks a relocation whose target the GPU only reads, in its pad */
++#define TEGRA_DRM_RELOC_READ_ONLY	BIT(0)
++
+ struct tegra_drm_job_v1 {
+ 	struct tegra_drm_job base;
+ 	struct tegra_drm_context_v1 *context;
+ 	unsigned int host1x_class;
+ 	bool scheduled;
++	DECLARE_BITMAP(relocs_read_only, DRM_TEGRA_BO_TABLE_MAX_ENTRIES_NUM);
+ };
+ 
+ static inline struct tegra_drm_job_v1 *
+@@ -73,6 +78,145 @@
+ 	return 0;
+ }
+ 
++/*
++ * A buffer is listed once per relocation, its reservation must be handled
++ * only the first time.
++ */
++static bool tegra_drm_bo_seen(struct tegra_bo **bos, unsigned int index)
++{
++	unsigned int i;
++
++	for (i = 0; i < index; i++)
++		if (bos[i]->gem.resv == bos[index]->gem.resv)
++			return true;
++
++	return false;
++}
++
++/* written if any relocation of the buffer is not marked read-only */
++static bool tegra_drm_bo_written(struct tegra_drm_job *job, unsigned int index)
++{
++	struct tegra_drm_job_v1 *job_v1 = to_tegra_drm_job_v1(job);
++	struct tegra_bo **bos = tegra_drm_job_bos_ptr(job);
++	unsigned int i;
++
++	for (i = index; i < job->num_bos; i++)
++		if (bos[i]->gem.resv == bos[index]->gem.resv &&
++		    !test_bit(i, job_v1->relocs_read_only))
++			return true;
++
++	return false;
++}
++
++static void tegra_drm_unlock_bos(struct ww_acquire_ctx *ctx,
++				 struct tegra_drm_job *job)
++{
++	struct tegra_bo **bos = tegra_drm_job_bos_ptr(job);
++	unsigned int i;
++
++	for (i = 0; i < job->num_bos; i++)
++		if (!tegra_drm_bo_seen(bos, i))
++			ww_mutex_unlock(&bos[i]->gem.resv->lock);
++
++	ww_acquire_fini(ctx);
++}
++
++static int tegra_drm_lock_bos(struct ww_acquire_ctx *ctx,
++			      struct tegra_drm_job *job)
++{
++	struct tegra_bo **bos = tegra_drm_job_bos_ptr(job);
++	struct dma_resv *slow = NULL;
++	unsigned int i, k;
++	int err;
++
++	ww_acquire_init(ctx, &reservation_ww_class);
++retry:
++	for (i = 0; i < job->num_bos; i++) {
++		if (tegra_drm_bo_seen(bos, i) || bos[i]->gem.resv == slow)
++			continue;
++
++		err = ww_mutex_lock_interruptible(&bos[i]->gem.resv->lock, ctx);
++		if (!err)
++			continue;
++
++		for (k = 0; k < i; k++)
++			if (!tegra_drm_bo_seen(bos, k) &&
++			    bos[k]->gem.resv != slow)
++				ww_mutex_unlock(&bos[k]->gem.resv->lock);
++
++		if (slow)
++			ww_mutex_unlock(&slow->lock);
++
++		if (err != -EDEADLK)
++			goto fail;
++
++		slow = bos[i]->gem.resv;
++		err = ww_mutex_lock_slow_interruptible(&slow->lock, ctx);
++		if (err)
++			goto fail;
++
++		goto retry;
++	}
++
++	ww_acquire_done(ctx);
++
++	return 0;
++
++fail:
++	ww_acquire_fini(ctx);
++
++	return err;
++}
++
++/* the fences the job has to wait for, the scheduler consumes them */
++static int tegra_drm_get_job_fences(struct tegra_drm_job *job)
++{
++	struct tegra_bo **bos = tegra_drm_job_bos_ptr(job);
++	struct tegra_drm_bo_fences *fences;
++	unsigned int i;
++	int err;
++
++	/* one entry per buffer, stored behind the buffer pointers */
++	fences = (struct tegra_drm_bo_fences *)(bos + job->num_bos);
++	job->bo_fences = fences;
++
++	for (i = 0; i < job->num_bos; i++) {
++		if (tegra_drm_bo_seen(bos, i))
++			continue;
++
++		err = dma_resv_reserve_fences(bos[i]->gem.resv, 1);
++		if (err)
++			return err;
++
++		/* a writer waits for everyone, a reader only for writers */
++		err = dma_resv_get_fences(bos[i]->gem.resv,
++					  dma_resv_usage_rw(tegra_drm_bo_written(job, i)),
++					  &fences[i].num_shared,
++					  &fences[i].shared);
++		if (err)
++			return err;
++	}
++
++	return 0;
++}
++
++static void tegra_drm_put_job_fences(struct tegra_drm_job *job)
++{
++	unsigned int i, k;
++
++	if (!job->bo_fences)
++		return;
++
++	for (i = 0; i < job->num_bos; i++) {
++		struct tegra_drm_bo_fences *f = &job->bo_fences[i];
++
++		for (k = 0; k < f->num_shared; k++)
++			dma_fence_put(f->shared[k]);
++
++		kfree(f->shared);
++	}
++}
++
+ static inline void tegra_drm_put_job_bos(struct tegra_drm_job *job)
+ {
+ 	struct tegra_bo **job_bos = tegra_drm_job_bos_ptr(job);
+@@ -105,6 +249,7 @@
+ 	host1x_cleanup_job(job->host, &job->base);
+ 	tegra_drm_context_v1_put(context);
+ 	tegra_drm_unprepare_job(job);
++	tegra_drm_put_job_fences(job);
+ 	tegra_drm_put_job_bos(job);
+ 	kfree(job_v1);
+ 
+@@ -134,7 +279,8 @@
+ 	}
+ 
+ 	job_size = sizeof(*job) +
+-		   sizeof(struct tegra_bo *) * submit->num_relocs;
++		   (sizeof(struct tegra_bo *) +
++		    sizeof(struct tegra_drm_bo_fences)) * submit->num_relocs;
+ 
+ 	job = kzalloc(job_size, GFP_NOWAIT);
+ 	if (!job) {
+@@ -370,12 +516,15 @@
+ 		}
+ 
+ 		job_bos[i] = to_tegra_bo(gem);
++
++		if (relocs[i].pad & TEGRA_DRM_RELOC_READ_ONLY)
++			__set_bit(i, job_v1->relocs_read_only);
+ 	}
+ 
+ 	job->num_bos = submit->num_relocs;
+ 
+ 	for (i = 0; i < job->num_bos; i++) {
+-		/* UAPI v1 doesn't have BO-write marking, mark them all */
++		/* for the GART mapping, mark them all as before */
+ 		set_bit(i, job->bos_write_bitmap);
+ 
+ 		gem = &job_bos[i]->gem;
+@@ -583,13 +732,25 @@
+ 	struct host1x_channel *channel = drm_channel->channel;
+ 	struct tegra_drm_file *fpriv = file->driver_priv;
+ 	struct drm_sched_entity *sched_entity;
++	struct tegra_bo **job_bos = tegra_drm_job_bos_ptr(job);
++	struct ww_acquire_ctx acquire_ctx;
++	struct dma_fence *fence;
++	unsigned int i;
+ 	int err;
+ 
++	err = tegra_drm_lock_bos(&acquire_ctx, job);
++	if (err)
++		return err;
++
++	err = tegra_drm_get_job_fences(job);
++	if (err)
++		goto err_unlock;
++
+ 	sched_entity = &fpriv->sched_entities[channel->id];
+ 	err = drm_sched_job_init(&job->sched_job, sched_entity, 1, NULL, channel->id);
+ 	if (err) {
+ 		JOB_ERROR("failed to prepare job for scheduling: %d", err);
+-		return err;
++		goto err_unlock;
+ 	}
+ 
+ 	context = tegra_drm_context_v1_get(context);
+@@ -599,12 +760,32 @@
+ 	job_v1->scheduled = true;
+ 
+ 	drm_sched_job_arm(&job->sched_job);
++	/* the job may finish and be freed while its buffers are still locked */
++	tegra_drm_job_get(job);
++	fence = dma_fence_get(&job->sched_job.s_fence->finished);
+ 	drm_sched_entity_push_job(&job->sched_job);
+ 
+ 	spin_unlock(&tegra->context_lock);
+ 	tegra_drm_context_v1_put(context);
+ 
++	/* anyone else using these buffers now waits for this job */
++	for (i = 0; i < job->num_bos; i++)
++		if (!tegra_drm_bo_seen(job_bos, i))
++			dma_resv_add_fence(job_bos[i]->gem.resv, fence,
++					   tegra_drm_bo_written(job, i) ?
++					   DMA_RESV_USAGE_WRITE :
++					   DMA_RESV_USAGE_READ);
++
++	tegra_drm_unlock_bos(&acquire_ctx, job);
++	dma_fence_put(fence);
++	tegra_drm_job_put(job);
++
+ 	return 0;
++
++err_unlock:
++	tegra_drm_unlock_bos(&acquire_ctx, job);
++
++	return err;
+ }
+ 
+ int tegra_drm_submit_job_v1(struct drm_device *drm,

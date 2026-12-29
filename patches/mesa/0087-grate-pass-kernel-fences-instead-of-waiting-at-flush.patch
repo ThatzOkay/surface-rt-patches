@@ -1,0 +1,397 @@
+From 77583dc4f17d13cb179d5f310603c1e59e7a5e2d Mon Sep 17 00:00:00 2001
+From: Kayori <thatzokay@proton.me>
+Date: Tue, 29 Dec 2026 09:13:18 +0100
+Subject: [PATCH 87/88] grate: pass kernel fences instead of waiting at
+ flush_resource
+
+flush_resource and resource export only submit the open job; the reader
+waits on the fence the kernel puts on the buffer. CPU maps of imported
+or exported buffers wait for those fences through the dma-buf. Buffers
+the GPU only reads are marked in the relocation's pad word, so readers
+do not wait for each other. grate_stream_open_relocs() also counts
+while a draw is built, which silences a false relocation log message.
+
+Needs a kernel whose classic submit ioctl attaches fences to the job's
+buffers. On an older kernel unfinished frames reach the screen.
+
+Checked on the Surface RT with such a kernel: 35 self-checking GPU tests
+give the same exit codes as before, no GPU timeouts.
+---
+ src/gallium/drivers/grate/drm/job.c        |  1 +
+ src/gallium/drivers/grate/drm/tegra.h      |  4 ++
+ src/gallium/drivers/grate/grate_bo.c       | 83 +++++++++++++++++-----
+ src/gallium/drivers/grate/grate_bo.h       |  5 ++
+ src/gallium/drivers/grate/grate_draw.c     |  2 +-
+ src/gallium/drivers/grate/grate_resource.c | 15 ++--
+ src/gallium/drivers/grate/grate_state.c    |  8 +--
+ src/gallium/drivers/grate/grate_stream.c   | 27 +++++--
+ src/gallium/drivers/grate/grate_stream.h   |  5 ++
+ 9 files changed, 113 insertions(+), 37 deletions(-)
+
+diff --git a/src/gallium/drivers/grate/drm/job.c b/src/gallium/drivers/grate/drm/job.c
+index 7c9a682cad4..bc16743188b 100644
+--- a/src/gallium/drivers/grate/drm/job.c
++++ b/src/gallium/drivers/grate/drm/job.c
+@@ -236,6 +236,7 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
+         relocs[i].target.handle = job->buffers[i].mapping;
+         relocs[i].target.offset = job->buffers[i].reloc.target_offset;
+         relocs[i].shift = job->buffers[i].reloc.shift;
++        relocs[i].pad = job->buffers[i].flags & DRM_TEGRA_RELOC_READ_ONLY;
+     }
+ 
+     memset(&cmdbuf, 0, sizeof(cmdbuf));
+diff --git a/src/gallium/drivers/grate/drm/tegra.h b/src/gallium/drivers/grate/drm/tegra.h
+index 8988bd3391c..d6b831efb2a 100644
+--- a/src/gallium/drivers/grate/drm/tegra.h
++++ b/src/gallium/drivers/grate/drm/tegra.h
+@@ -89,6 +89,10 @@ int drm_tegra_pushbuf_end(struct drm_tegra_pushbuf *pushbuf, uint32_t *ptr);
+ int drm_tegra_pushbuf_wait(struct drm_tegra_pushbuf *pushbuf,
+                            struct drm_tegra_syncpoint *syncpt,
+                            uint32_t value);
++/* relocation flag: the GPU only reads the target. It reaches the kernel in
++ * the reloc's pad word, unmarked targets count as written. */
++#define DRM_TEGRA_RELOC_READ_ONLY (1 << 0)
++
+ int drm_tegra_pushbuf_relocate(struct drm_tegra_pushbuf *pushbuf,
+                                uint32_t **ptrp,
+                                struct drm_tegra_mapping *target,
+diff --git a/src/gallium/drivers/grate/grate_bo.c b/src/gallium/drivers/grate/grate_bo.c
+index 43fc41ed126..870630d577e 100644
+--- a/src/gallium/drivers/grate/grate_bo.c
++++ b/src/gallium/drivers/grate/grate_bo.c
+@@ -24,6 +24,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <poll.h>
+ #include <stdint.h>
+ #include <string.h>
+ #include <stdio.h>
+@@ -201,24 +202,13 @@ wait_log_report(void)
+    memset(wait_log, 0, sizeof(wait_log));
+ }
+ 
+-int
+-grate_bo_wait(struct grate_bo *bo)
++/* The draws that use the BO may still sit in the open job. Another thread
++ * can be building it: the lock waits for its draw to end. */
++static int
++submit_open_job(struct grate_bo *bo, bool *flushed)
+ {
+-   static int logging = -1;
+    struct grate_stream *batch;
+-   const char *why = grate_bo_wait_why ? grate_bo_wait_why : "other";
+-   unsigned long long t0 = 0, t1 = 0, t2 = 0;
+-   bool flushed = false, blocked = false;
+-   int ret = 0;
+ 
+-   grate_bo_wait_why = NULL;
+-   if (logging < 0)
+-      logging = getenv("GRATE_BO_WAIT_LOG") != NULL;
+-   if (logging)
+-      t0 = wait_now_us();
+-
+-   /* The draws that use the BO may still sit in the open job. Another
+-    * thread can be building it: the lock waits for its draw to end. */
+    pthread_mutex_lock(&bo->drm->stream_lock);
+    batch = bo->drm->batch_stream;
+    if (bo->open_batch && batch && batch->batch_serial == bo->open_batch) {
+@@ -232,15 +222,67 @@ grate_bo_wait(struct grate_bo *bo)
+          pthread_mutex_unlock(&bo->drm->stream_lock);
+          return err;
+       }
+-      flushed = true;
++      if (flushed)
++         *flushed = true;
+    }
+    pthread_mutex_unlock(&bo->drm->stream_lock);
++   return 0;
++}
++
++int
++grate_bo_submit(struct grate_bo *bo)
++{
++   return submit_open_job(bo, NULL);
++}
++
++/* Wait for the kernel's fences of a shared BO: a dma-buf polls writable once
++ * every job using it, of any process, has finished. */
++static int
++wait_shared(struct grate_bo *bo)
++{
++   struct pollfd pfd = { .events = POLLOUT };
++   int ret;
++
++   ret = drmPrimeHandleToFD(bo->drm->fd, bo->handle, DRM_CLOEXEC, &pfd.fd);
++   if (ret < 0)
++      return ret;
++
++   do {
++      ret = poll(&pfd, 1, 1000);
++   } while (ret < 0 && errno == EINTR);
++   close(pfd.fd);
++
++   if (ret < 0)
++      return -errno;
++   return ret ? 0 : -ETIMEDOUT;
++}
++
++int
++grate_bo_wait(struct grate_bo *bo)
++{
++   static int logging = -1;
++   const char *why = grate_bo_wait_why ? grate_bo_wait_why : "other";
++   unsigned long long t0 = 0, t1 = 0, t2 = 0;
++   bool flushed = false, blocked = false;
++   int ret = 0;
++
++   grate_bo_wait_why = NULL;
++   if (logging < 0)
++      logging = getenv("GRATE_BO_WAIT_LOG") != NULL;
++   if (logging)
++      t0 = wait_now_us();
++
++   ret = submit_open_job(bo, &flushed);
++   if (ret)
++      return ret;
+    if (logging)
+       t1 = wait_now_us();
+    if (bo->pending_channel) {
+       blocked = true;
+       ret = drm_tegra_fence_wait(&bo->pending, 1000000000UL, "bo");
+    }
++   if (!ret && bo->shared)
++      ret = wait_shared(bo);
+ 
+    if (logging) {
+       static unsigned long long last_report;
+@@ -357,9 +399,9 @@ int grate_bo_unmap(struct grate_bo *bo)
+ 
+ int grate_bo_export(struct grate_bo *bo, uint32_t flags)
+ {
+-   int wait_err = grate_bo_wait(bo);
+-   if (wait_err)
+-      return wait_err;
++   int submit_err = grate_bo_submit(bo);
++   if (submit_err)
++      return submit_err;
+    int fd, err;
+ 
+    /* DRM_RDWR: the importer (e.g. the compositor) needs to be able to
+@@ -377,6 +419,8 @@ int grate_bo_export(struct grate_bo *bo, uint32_t flags)
+       return err;
+    }
+ 
++   bo->shared = true;
++
+     return fd;
+ }
+ 
+@@ -455,6 +499,7 @@ grate_bo_import(struct grate_device *drm, int fd)
+       else
+          grate_bo_ref(bo);
+    }
++   bo->shared = true;
+    pthread_mutex_unlock(&drm->bo_map_lock);
+    
+    assert(bo->drm != NULL && "post-condition");
+diff --git a/src/gallium/drivers/grate/grate_bo.h b/src/gallium/drivers/grate/grate_bo.h
+index e8bba8da928..b0416ebae98 100644
+--- a/src/gallium/drivers/grate/grate_bo.h
++++ b/src/gallium/drivers/grate/grate_bo.h
+@@ -46,6 +46,9 @@ struct grate_bo {
+     /* Serial of the open job that uses this BO and was not submitted yet,
+      * 0 if none: the CPU must submit it before touching the BO. */
+     uint32_t open_batch;
++    /* Imported or exported: other processes' jobs use it too, and only the
++     * kernel's fences know about those. */
++    bool shared;
+ 
+     /* List of channel mappings where made for this BO, for cleanup */
+     struct util_dynarray channel_maps;
+@@ -61,6 +64,8 @@ struct grate_bo *grate_bo_ref(struct grate_bo *bo);
+ void grate_bo_unref(struct grate_bo *bo);
+ int grate_bo_get_handle(struct grate_bo *bo, uint32_t *handle);
+ int grate_bo_wait(struct grate_bo *bo);
++/* Submit the open job if it uses the BO, without waiting for the GPU. */
++int grate_bo_submit(struct grate_bo *bo);
+ /* Buffers up to this size keep their CPU mapping after grate_bo_unmap(). */
+ #define GRATE_BO_KEEP_MAPPED (1024 * 1024)
+ 
+diff --git a/src/gallium/drivers/grate/grate_draw.c b/src/gallium/drivers/grate/grate_draw.c
+index ca55e42c7d9..c9cb43e847e 100644
+--- a/src/gallium/drivers/grate/grate_draw.c
++++ b/src/gallium/drivers/grate/grate_draw.c
+@@ -670,7 +670,7 @@ grate_draw_vbo(struct pipe_context *pcontext,
+ 
+       index_offset += draws->start * info->index_size;
+       GRATE_PUSHBUF_WORD(ptr, host1x_opcode_incr(REG_TGR3D_IDX_INDEX_BASE, 1));
+-      grate_stream_push_reloc(stream, &ptr, grate_resource(index_buffer)->bo, index_offset);
++      grate_stream_push_read_reloc(stream, &ptr, grate_resource(index_buffer)->bo, index_offset);
+    } else
+       offset = draws->start;
+ 
+diff --git a/src/gallium/drivers/grate/grate_resource.c b/src/gallium/drivers/grate/grate_resource.c
+index 4f649da63a2..0082f73cc74 100644
+--- a/src/gallium/drivers/grate/grate_resource.c
++++ b/src/gallium/drivers/grate/grate_resource.c
+@@ -38,8 +38,8 @@ grate_resource_get_handle(struct pipe_screen *pscreen,
+       return false;
+ 
+    resource = grate_resource(presource);
+-   grate_bo_wait_why = "export";
+-   if (grate_bo_wait(resource->bo))
++   /* the importer waits on the fence of the job, not the CPU here */
++   if (grate_bo_submit(resource->bo))
+       return false;
+ 
+    if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
+@@ -560,7 +560,7 @@ grate_blit_flip_2d(struct grate_context *context,
+    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_nonincr(0x02b, 1));
+    grate_stream_push_reloc(&gr2d->stream, &ptr, dst->bo, doff);
+    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_nonincr(0x031, 1));
+-   grate_stream_push_reloc(&gr2d->stream, &ptr, src->bo, soff);
++   grate_stream_push_read_reloc(&gr2d->stream, &ptr, src->bo, soff);
+    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_nonincr(0x01f, 1));
+    /* 0x01f - controlmain: [29] fast rotate wait for read, [20] source colour
+     * depth same, [17:16] destination 32 bits per pixel */
+@@ -841,7 +841,7 @@ grate_blit(struct pipe_context *pcontext, const struct pipe_blit_info *info)
+ 
+    GRATE_PUSHBUF_WORD(ptr, dst->level_pitch[info->dst.level]);
+ 
+-   grate_stream_push_reloc(&gr2d->stream, &ptr, src->bo,
++   grate_stream_push_read_reloc(&gr2d->stream, &ptr, src->bo,
+                            src->level_offset[info->src.level]);
+ 
+    GRATE_PUSHBUF_WORD(ptr, src->level_pitch[info->src.level]);
+@@ -1076,10 +1076,11 @@ grate_clear_depth_stencil(struct pipe_context *pipe,
+ static void
+ grate_flush_resource(struct pipe_context *ctx, struct pipe_resource *resource)
+ {
+-   grate_bo_wait_why = "flush_resource";
+-   int err = grate_bo_wait(grate_resource(resource)->bo);
++   /* Whoever reads the buffer next (compositor, display) waits on the
++    * fence the kernel puts on it at submit: do not wait for the GPU here. */
++   int err = grate_bo_submit(grate_resource(resource)->bo);
+    if (err)
+-      grate_loge("resource wait failed: %d\n", err);
++      grate_loge("resource submit failed: %d\n", err);
+ }
+ 
+ /*
+diff --git a/src/gallium/drivers/grate/grate_state.c b/src/gallium/drivers/grate/grate_state.c
+index 950849b2f9d..484248c0765 100644
+--- a/src/gallium/drivers/grate/grate_state.c
++++ b/src/gallium/drivers/grate/grate_state.c
+@@ -729,7 +729,7 @@ emit_attribs(struct grate_context *context, uint32_t **ptrp)
+       attrib |= TGR3D_IDX_ATTRIBUTE_MODE_ATTR_STRIDE(e->stride);
+ 
+       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_IDX_ATTRIBUTE_BASE(i), 2));
+-      grate_stream_push_reloc(stream, ptrp, r->bo, vb->buffer_offset + e->offset);
++      grate_stream_push_read_reloc(stream, ptrp, r->bo, vb->buffer_offset + e->offset);
+       GRATE_PUSHBUF_WORD(*ptrp, attrib);
+    }
+ }
+@@ -1151,13 +1151,13 @@ emit_epochs(struct grate_context *context, struct grate_fp_epochs *epochs,
+       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(
+                                    REG_TGR3D_PSEQ_COMMAND_EVEN(slot++), 2));
+       GRATE_PUSHBUF_WORD(*ptrp, 1 + epoch->num_constants);
+-      grate_stream_push_reloc(stream, ptrp, context->const_ring_bo,
++      grate_stream_push_read_reloc(stream, ptrp, context->const_ring_bo,
+                               const_offset[i]);
+ 
+       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(
+                                    REG_TGR3D_PSEQ_COMMAND_EVEN(slot++), 2));
+       GRATE_PUSHBUF_WORD(*ptrp, 0x10000000 | epoch->prog_words);
+-      grate_stream_push_reloc(stream, ptrp, epochs->program_bo,
++      grate_stream_push_read_reloc(stream, ptrp, epochs->program_bo,
+                               epoch->prog_offset);
+ 
+       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(
+@@ -1478,7 +1478,7 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
+       }
+       GRATE_PUSHBUF_WORD(ptr,
+                          host1x_opcode_incr(REG_TGR3D_TEX_TEXADDR(i), 1));
+-      grate_stream_push_reloc(stream, &ptr,
++      grate_stream_push_read_reloc(stream, &ptr,
+                               res->sampler_bo ? res->sampler_bo : res->bo,
+                               res->sampler_bo ? 0 : res->level_offset[0]);
+       if (res->b.target == PIPE_TEXTURE_CUBE) {
+diff --git a/src/gallium/drivers/grate/grate_stream.c b/src/gallium/drivers/grate/grate_stream.c
+index a24015d426d..60423cb48f9 100644
+--- a/src/gallium/drivers/grate/grate_stream.c
++++ b/src/gallium/drivers/grate/grate_stream.c
+@@ -255,7 +255,9 @@ grate_stream_commit(struct grate_stream *stream)
+ unsigned
+ grate_stream_open_relocs(const struct grate_stream *stream)
+ {
+-   if (!stream->batching || stream->status != GRATE_STREAM_READY)
++   /* a draw reads this while it builds, too: it must not read as empty */
++   if (!stream->batching || (stream->status != GRATE_STREAM_READY &&
++                             stream->status != GRATE_STREAM_CONSTRUCT))
+       return 0;
+    return stream->job->num_buffers;
+ }
+@@ -551,10 +553,9 @@ __grate_stream_get_channel_mapping(struct grate_stream *stream,
+  * Push a memory reference to the stream.
+  */
+ 
+-int
+-grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
+-                        struct grate_bo *bo,
+-                        unsigned offset)
++static int
++push_reloc(struct grate_stream *stream, uint32_t **ptrp,
++           struct grate_bo *bo, unsigned offset, uint32_t flags)
+ {
+    int ret;
+    struct drm_tegra_mapping *mapping = NULL;
+@@ -564,7 +565,7 @@ grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
+       return ret;
+ 
+    ret = drm_tegra_pushbuf_relocate(stream->pushbuf, ptrp, mapping, 
+-                                    offset, 0, 0);
++                                    offset, 0, flags);
+    if (ret < 0) {
+       stream->status = GRATE_STREAM_CONSTRUCTION_FAILED;
+       grate_loge("drm_tegra_pushbuf_relocate() failed %d\n", ret);
+@@ -574,6 +575,20 @@ grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
+    return ret;
+ }
+ 
++int
++grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
++                        struct grate_bo *bo, unsigned offset)
++{
++   return push_reloc(stream, ptrp, bo, offset, 0);
++}
++
++int
++grate_stream_push_read_reloc(struct grate_stream *stream, uint32_t **ptrp,
++                             struct grate_bo *bo, unsigned offset)
++{
++   return push_reloc(stream, ptrp, bo, offset, DRM_TEGRA_RELOC_READ_ONLY);
++}
++
+ int grate_stream_push_sync_cond(struct grate_stream *stream, uint32_t **ptrp,
+                                 enum drm_tegra_sync_cond cond)
+ {
+diff --git a/src/gallium/drivers/grate/grate_stream.h b/src/gallium/drivers/grate/grate_stream.h
+index 6ae8e06b498..76cc3169e18 100644
+--- a/src/gallium/drivers/grate/grate_stream.h
++++ b/src/gallium/drivers/grate/grate_stream.h
+@@ -154,6 +154,11 @@ grate_stream_wait_last(struct grate_stream *stream, uint32_t **ptrp);
+ int
+ grate_stream_reserve(struct grate_stream *stream, unsigned relocs);
+ 
++/* for a buffer the GPU only reads */
++int
++grate_stream_push_read_reloc(struct grate_stream *stream, uint32_t **ptrp,
++                             struct grate_bo *bo, unsigned offset);
++
+ int
+ grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
+                         struct grate_bo *bo, unsigned offset);
+-- 
+2.98.0
+
