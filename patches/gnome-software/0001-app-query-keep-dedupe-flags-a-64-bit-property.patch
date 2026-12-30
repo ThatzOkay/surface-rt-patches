@@ -1,0 +1,43 @@
+From: Surface RT bring-up
+Subject: [PATCH] app-query: keep dedupe-flags a 64-bit GObject property
+
+GsAppListFilterFlags deliberately has a G_MAXUINT64 enum member and a
+static assertion requiring sizeof(guint64). The GFlags property introduced
+a width mismatch: g_object_new_valist reads 32 bits while callers pass
+64-bit enums. On ARMv7 this misaligns following varargs and crashes the
+overview page with property-name pointer 0x18 (the dedupe flag bits).
+
+Keep the public enum ABI and restore a uint64 property and value accessors.
+
+--- a/lib/gs-app-query.c
++++ b/lib/gs-app-query.c
+@@ -251,7 +251,7 @@
+ 		g_value_set_uint (value, self->max_results);
+ 		break;
+ 	case PROP_DEDUPE_FLAGS:
+-		g_value_set_flags (value, self->dedupe_flags);
++		g_value_set_uint64 (value, self->dedupe_flags);
+ 		break;
+ 	case PROP_SORT_FUNC:
+ 		g_value_set_pointer (value, self->sort_func);
+@@ -358,7 +358,7 @@
+ 	case PROP_DEDUPE_FLAGS:
+ 		/* Construct only. */
+ 		g_assert (self->dedupe_flags == 0);
+-		self->dedupe_flags = g_value_get_flags (value);
++		self->dedupe_flags = g_value_get_uint64 (value);
+ 		break;
+ 	case PROP_SORT_FUNC:
+ 		/* Construct only. */
+@@ -604,9 +604,9 @@
+ 	 * Since: 43
+ 	 */
+ 	props[PROP_DEDUPE_FLAGS] =
+-		g_param_spec_flags ("dedupe-flags", "Dedupe Flags",
++		g_param_spec_uint64 ("dedupe-flags", "Dedupe Flags",
+ 				    "Flags to specify how to deduplicate the returned apps, if at all.",
+-				    GS_TYPE_APP_LIST_FILTER_FLAGS, GS_APP_LIST_FILTER_FLAG_NONE,
++				    0, G_MAXUINT64, GS_APP_LIST_FILTER_FLAG_NONE,
+ 				    G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY |
+ 				    G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+ 
