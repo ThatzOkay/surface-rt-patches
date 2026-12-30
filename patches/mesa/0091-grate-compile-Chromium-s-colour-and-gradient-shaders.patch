@@ -1,0 +1,458 @@
+From d2c4d8630c5005edf8c0bc40b8f517e7c81f698a Mon Sep 17 00:00:00 2001
+From: Kayori <thatzokay@proton.me>
+Date: Wed, 30 Dec 2026 13:43:43 +0100
+Subject: [PATCH 91/93] grate: compile Chromium's colour and gradient shaders
+
+Four fragment programs Chromium hands to Ganesh were refused. Let the
+new layout handle biased fetches and programs with more constants than
+one pass holds, fuse fragment multiply-adds, and compile a program with
+a MAD both ways, keeping the one with fewer steps.
+
+Checked on a Surface RT with render tests against a CPU model for the
+four programs and MAD operand forms, and the grate GPU tests (same
+results as without the change).
+---
+ src/gallium/drivers/grate/fp/layout2.c     | 71 +++++++++++++++++++---
+ src/gallium/drivers/grate/fp/tgsi.c        | 61 ++++++++++++++++++-
+ src/gallium/drivers/grate/grate_compiler.h |  6 +-
+ src/gallium/drivers/grate/grate_program.c  | 65 ++++++++++++++++----
+ src/gallium/drivers/grate/grate_screen.c   |  3 +
+ 5 files changed, 185 insertions(+), 21 deletions(-)
+
+diff --git a/src/gallium/drivers/grate/fp/layout2.c b/src/gallium/drivers/grate/fp/layout2.c
+index 2bc99cd5ba7..3cb2f2b09d2 100644
+--- a/src/gallium/drivers/grate/fp/layout2.c
++++ b/src/gallium/drivers/grate/fp/layout2.c
+@@ -136,6 +136,11 @@ struct l2 {
+    /* an operation may only be scheduled when fewer than this many operations
+     * that came before it in the program are still waiting */
+    unsigned window;
++   /* a program with more constants than the bank holds is split into passes
++    * between rounds: the most constants one round may read, 0 for no limit */
++   unsigned round_constants;
++   bool deriv;
++   uint32_t round_bits[L2_MAX_STEPS][GRATE_FP_LOGICAL_WORDS];
+ };
+ 
+ static bool alu_is_plain_copy(const struct fp_alu_instr *a);
+@@ -437,14 +442,11 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
+          }
+       }
+       if (instr->tex & (1 << 10)) {
+-         /* a biased fetch (bit 12) also reads the bias register, which this
+-          * layout does not model: the old layout places it */
+          /* An array fetch was right on the tablet with one row of
+           * registers only: with two (shaders.random.texture.fragment.10)
+           * the image was wrong though the evaluator found the layout equal
+           * to the sequential program. */
+-         if ((instr->tex & (0x10 | (1 << 12))) ||
+-             (instr->tex_layer && s->rows != 1)) {
++         if ((instr->tex & 0x10) || (instr->tex_layer && s->rows != 1)) {
+             ok = false;
+             break;
+          }
+@@ -459,9 +461,12 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
+           * use R0/R1. The other fetches may use R2/R3 */
+          unsigned mask = 1;
+          bool either = false;
++         /* A biased fetch (bit 12) reads the bias from R3 with the
++          * coordinates in R0/R1: it keeps that pair */
++         const bool bias = instr->tex & (1 << 12);
+          /* An array fetch (a lowered cube map) also reads the layer, from
+           * R2 with the coordinates in R0/R1: it keeps that pair. */
+-         if (s->reinterp && !instr->tex_layer) {
++         if (s->reinterp && !instr->tex_layer && !bias) {
+             bool again = false, all_dup = true;
+             unsigned direct = 0;
+             for (unsigned k = 0; k < 2; k++) {
+@@ -497,7 +502,8 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
+             }
+          }
+          op->pair_mask = mask;
+-         const bool rel = (s->dyn_pair || either) && !instr->tex_layer;
++         const bool rel =
++            (s->dyn_pair || either) && !instr->tex_layer && !bias;
+          const unsigned fixed = rel ? 0 : (mask == 2);
+          op->tex_hi = fixed;
+          for (unsigned k = 0; k < 2; k++) {
+@@ -530,6 +536,18 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
+             else
+                op->in[op->num_in++] = d;
+          }
++         if (ok && bias) {
++            int d = cur_fp20(&cur, 3);
++            if (d >= 0 && s->defs[d].detached) {
++               d = l2_new_copy(s, d, &ok);
++               if (ok)
++                  s->defs[d].detached = false;
++            }
++            if (!ok || d < 0 || !tie(s, d, oi, 3, -1))
++               ok = false;
++            else
++               op->in[op->num_in++] = d;
++         }
+          if (!ok)
+             break;
+          for (unsigned c = 0; c < 4; c++) {
+@@ -1352,12 +1370,45 @@ place_unit(struct l2 *s, struct l2_op *op, unsigned step, int64_t gfirst)
+    return true;
+ }
+ 
++static void
++l2_limit_constants(struct l2 *s, const struct grate_fp_shader *fp)
++{
++   s->deriv = fp->uses_derivatives;
++   if (fp->info.num_constants > GRATE_FP_MAX_CONSTANTS)
++      s->round_constants = GRATE_FP_MAX_CONSTANTS - (s->deriv ? 4 : 0);
++}
++
++/* The constants the round of step would read with op added; false when the
++ * bank cannot hold them */
++static bool
++round_takes_constants(const struct l2 *s, const struct l2_op *op,
++                      unsigned step, uint32_t *bits)
++{
++   unsigned count = 0;
++
++   memcpy(bits, s->round_bits[step / s->rows],
++          sizeof(s->round_bits[0]));
++   for (unsigned i = 0; i < L2_SRCS; i++) {
++      int id = grate_fp_constant_id(op->alu.src[i].index);
++      /* with derivatives the reads of r32, r40, ... are the quad exchange */
++      if (id >= 0 && !(s->deriv && id % 8 == 0))
++         bits[id / 32] |= 1u << (id % 32);
++   }
++   for (unsigned i = 0; i < GRATE_FP_LOGICAL_WORDS; i++)
++      count += util_bitcount(bits[i]);
++   return count <= s->round_constants;
++}
++
+ static bool
+ place_alu(struct l2 *s, struct l2_op *op, unsigned step, int64_t g,
+           unsigned packet, unsigned slot)
+ {
++   uint32_t bits[GRATE_FP_LOGICAL_WORDS];
++
+    if (!ops_ready(s, op, g, step))
+       return false;
++   if (s->round_constants && !round_takes_constants(s, op, step, bits))
++      return false;
+    /* the reads of a quad write need the packet two after it in the same round */
+    if (op->dst_def >= 0 && s->defs[op->dst_def].quad &&
+        step % s->rows == s->rows - 1)
+@@ -1392,6 +1443,8 @@ place_alu(struct l2 *s, struct l2_op *op, unsigned step, int64_t g,
+       d->land = g + 2;
+       d->last_read = g + 2;
+    }
++   if (s->round_constants)
++      memcpy(s->round_bits[step / s->rows], bits, sizeof(bits));
+    op->placed = true;
+    op->step = step;
+    op->packet = packet;
+@@ -1538,6 +1591,7 @@ l2_schedule(struct l2 *s)
+       }
+    }
+    compute_heights(s);
++   memset(s->round_bits, 0, sizeof(s->round_bits));
+    if (getenv("GRATE_LAYOUT_DIAG"))
+       fprintf(
+          stderr,
+@@ -2374,7 +2428,8 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
+ {
+    static struct l2 storage;
+    struct l2 *s = &storage;
+-   static const unsigned windows[] = {3, 5, 8, 12, 20, 40, 1000};
++   static const unsigned windows[] = {1,  2,  3,  4,  5,  6,  7,  8,  10, 12,
++                                      14, 16, 20, 24, 28, 32, 40, 56, 1000};
+    struct cand {
+       unsigned rows, window, steps, packets;
+       bool prop, detach, reinterp, dyn_pair, nodup;
+@@ -2394,6 +2449,7 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
+             continue;
+          memset(s, 0, sizeof(*s));
+          s->rows = rows;
++         l2_limit_constants(s, fp);
+          s->nodup = nodup;
+          s->prop = group >= 5;
+          s->detach = group >= 1;
+@@ -2496,6 +2552,7 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
+          continue;
+       memset(s, 0, sizeof(*s));
+       s->rows = cands[c].rows;
++      l2_limit_constants(s, fp);
+       s->window = cands[c].window;
+       s->detach = cands[c].detach;
+       s->reinterp = cands[c].reinterp;
+diff --git a/src/gallium/drivers/grate/fp/tgsi.c b/src/gallium/drivers/grate/fp/tgsi.c
+index b9dd3d98f55..d0edad6bbf3 100644
+--- a/src/gallium/drivers/grate/fp/tgsi.c
++++ b/src/gallium/drivers/grate/fp/tgsi.c
+@@ -1608,6 +1608,7 @@ emit_tgsi_instr(struct grate_fp_shader *fp, const struct tgsi_full_instruction *
+       break;
+    }
+ 
++   case TGSI_OPCODE_MAD:
+    case TGSI_OPCODE_CMP: {
+       const struct tgsi_src_register *a = &inst->Src[0].Register;
+       const struct tgsi_src_register *b = &inst->Src[1].Register;
+@@ -1640,7 +1641,7 @@ emit_tgsi_instr(struct grate_fp_shader *fp, const struct tgsi_full_instruction *
+          *inputs[i] = &staged;
+       }
+       emit_vALU(fp, &inst->Dst[0].Register, saturate, a, b, c,
+-                TGSI_OPCODE_CMP);
++                inst->Instruction.Opcode);
+       break;
+    }
+ 
+@@ -2042,6 +2043,58 @@ lower_ssg(struct grate_fp_shader *fp, struct util_dynarray *instructions)
+    *instructions = out;
+ }
+ 
++/* A fused MAD needs its addend in a register together with both factors,
++ * which can cost a program register rows. Note that the program has one, and
++ * with split turn each back into MUL and ADD (see grate_compile_fs()). */
++static void
++lower_mad(struct grate_fp_shader *fp, struct util_dynarray *instructions,
++          bool split)
++{
++   util_dynarray_foreach (instructions, struct tgsi_full_instruction, code)
++      fp->has_mad |= code->Instruction.Opcode == TGSI_OPCODE_MAD;
++   /* without a temporary to spare there is no second way to compile it */
++   if (fp->num_temporaries >= GRATE_FP_MAX_TEMPS)
++      fp->has_mad = false;
++   if (!split || !fp->has_mad)
++      return;
++
++   /* each product is read by the addition that follows it only: one
++    * temporary serves them all */
++   unsigned temp = fp->num_temporaries++;
++   struct util_dynarray out;
++   util_dynarray_init(&out, NULL);
++   util_dynarray_foreach (instructions, struct tgsi_full_instruction, code) {
++      struct tgsi_full_instruction inst = *code;
++      if (inst.Instruction.Opcode != TGSI_OPCODE_MAD) {
++         util_dynarray_append_typed(&out, struct tgsi_full_instruction, inst);
++         continue;
++      }
++
++      struct tgsi_full_instruction mul = inst;
++      mul.Instruction.Opcode = TGSI_OPCODE_MUL;
++      mul.Instruction.NumSrcRegs = 2;
++      mul.Instruction.Saturate = 0;
++      memset(&mul.Dst[0], 0, sizeof(mul.Dst[0]));
++      mul.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
++      mul.Dst[0].Register.Index = temp;
++      mul.Dst[0].Register.WriteMask = inst.Dst[0].Register.WriteMask;
++      util_dynarray_append_typed(&out, struct tgsi_full_instruction, mul);
++
++      struct tgsi_full_instruction add = inst;
++      add.Instruction.Opcode = TGSI_OPCODE_ADD;
++      add.Instruction.NumSrcRegs = 2;
++      memset(&add.Src[0], 0, sizeof(add.Src[0]));
++      add.Src[0].Register.File = TGSI_FILE_TEMPORARY;
++      add.Src[0].Register.Index = temp;
++      set_src_swizzle(&add.Src[0].Register, TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
++                      TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
++      add.Src[1] = inst.Src[2];
++      util_dynarray_append_typed(&out, struct tgsi_full_instruction, add);
++   }
++   util_dynarray_fini(instructions);
++   *instructions = out;
++}
++
+ /* The hardware has EQUAL, GREATER and GEQUAL conditions but no NOTEQUAL:
+  * SNE(a, b) is SEQ(a, b) followed by 1 - x. */
+ static void
+@@ -2508,6 +2561,7 @@ scalarize_for_spilling(struct util_dynarray *instructions)
+       case TGSI_OPCODE_SEQ:
+       case TGSI_OPCODE_CMP:
+       case TGSI_OPCODE_LRP:
++      case TGSI_OPCODE_MAD:
+          break;
+       default:
+          split = false;
+@@ -2613,7 +2667,8 @@ lower_select_comparisons(struct util_dynarray *instructions)
+ 
+ void
+ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
+-                 const struct grate_fp_output *output, bool spilling)
++                 const struct grate_fp_output *output, bool spilling,
++                 bool split_mad)
+ {
+    list_inithead(&fp->fp_instructions);
+    list_inithead(&fp->alu_instructions);
+@@ -2631,6 +2686,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
+    fp->num_temporaries = 0;
+    fp->allocation_failed = false;
+    fp->spilling = spilling;
++   fp->has_mad = false;
+    fp->uses_derivatives = false;
+    fp->position_sysval = -1;
+    fp->position_input = -1;
+@@ -2925,6 +2981,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
+    }
+ 
+    lower_ssg(fp, &instructions);
++   lower_mad(fp, &instructions, split_mad);
+ 
+    /* Fragment output values stay virtual until all shader operations have
+     * consumed the sampled pixel. Early masked DW stores alias R2/R3 and
+diff --git a/src/gallium/drivers/grate/grate_compiler.h b/src/gallium/drivers/grate/grate_compiler.h
+index 882169e675a..c5e7a445ee6 100644
+--- a/src/gallium/drivers/grate/grate_compiler.h
++++ b/src/gallium/drivers/grate/grate_compiler.h
+@@ -28,6 +28,7 @@ struct tgsi_full_instruction;
+ /* Constants a program may use before it is split into epochs of at most
+  * GRATE_FP_MAX_CONSTANTS each. */
+ #define GRATE_FP_MAX_LOGICAL_CONSTANTS 192
++#define GRATE_FP_LOGICAL_WORDS         (GRATE_FP_MAX_LOGICAL_CONSTANTS / 32)
+ /* The source index of logical constant n: the bank registers R32-R63 for the
+  * first 32. The others only exist until split_into_epochs() gives them a
+  * bank slot, and are numbered past every register the ALU reads, because
+@@ -242,6 +243,9 @@ struct grate_fp_shader {
+    /* the value being allocated lives across an SFU op, which needs rows R0-R3
+     * for its operand and result: keep it out of them */
+    bool avoid_rows;
++   /* the TGSI had a MAD */
++   bool has_mad;
++
+    bool allocation_failed;
+    float immediates[GRATE_FP_MAX_IMMEDIATES][4];
+    unsigned num_immediates;
+@@ -291,6 +295,6 @@ grate_tgsi_to_vp(struct grate_vp_shader *vp, struct tgsi_parse_context *tgsi);
+ 
+ void grate_tgsi_to_fp(struct grate_fp_shader *fp,
+                       struct tgsi_parse_context *tgsi,
+-                      const struct grate_fp_output *output, bool spilling);
++                      const struct grate_fp_output *output, bool spilling, bool split_mad);
+ 
+ #endif
+diff --git a/src/gallium/drivers/grate/grate_program.c b/src/gallium/drivers/grate/grate_program.c
+index 4dccb2bd7b3..ada5328591f 100644
+--- a/src/gallium/drivers/grate/grate_program.c
++++ b/src/gallium/drivers/grate/grate_program.c
+@@ -1426,7 +1426,6 @@ emit_fp_blocks(struct util_dynarray *buf, enum drm_tegra_soc_id soc_id,
+  * the epochs. The result holds the blocks and the constants of every epoch,
+  * see grate_fp_epochs. The steps and instructions of fp are consumed.
+  */
+-#define GRATE_FP_LOGICAL_WORDS (GRATE_FP_MAX_LOGICAL_CONSTANTS / 32)
+ #define GRATE_FP_MAX_EPOCH_STEPS 64
+ /* the addresses of the ALU and MFU instructions of a step are six bits.
+  * NVIDIA's compiler fills an epoch with exactly 64 ALU packets (addresses
+@@ -1825,14 +1824,12 @@ layout_v2_enabled(void)
+    return !(v2 && !strcmp(v2, "0"));
+ }
+ 
+-/**
+- * Compiles the program of so->base.tokens, storing the output the mode asks
+- * for, into so->blob and so->info.
+- */
++/* One way of compiling the program: see grate_compile_fs() */
+ static bool
+-grate_compile_fs(struct grate_context *context,
+-                 struct grate_fragment_shader_state *so,
+-                 const struct grate_fp_output *output)
++grate_compile_fs_variant(struct grate_context *context,
++                         struct grate_fragment_shader_state *so,
++                         const struct grate_fp_output *output, bool split_mad,
++                         bool *has_mad)
+ {
+    enum drm_tegra_soc_id soc_id = context->drm->soc_id;
+ 
+@@ -1841,14 +1838,15 @@ grate_compile_fs(struct grate_context *context,
+    assert(ok == TGSI_PARSE_OK);
+ 
+    struct grate_fp_shader fp;
+-   grate_tgsi_to_fp(&fp, &parser, output, false);
++   grate_tgsi_to_fp(&fp, &parser, output, false, split_mad);
++   *has_mad = fp.has_mad;
+    if (fp.allocation_failed && fp.register_pressure) {
+       free_fragment_ir(&fp);
+       tgsi_parse_free(&parser);
+       ok = tgsi_parse_init(&parser, so->base.tokens);
+       if (ok != TGSI_PARSE_OK)
+          return false;
+-      grate_tgsi_to_fp(&fp, &parser, output, true);
++      grate_tgsi_to_fp(&fp, &parser, output, true, split_mad);
+    }
+    tgsi_parse_free(&parser);
+    if (fp.allocation_failed) {
+@@ -1898,8 +1896,12 @@ grate_compile_fs(struct grate_context *context,
+                  sig_why ? sig_why : "?");
+    }
+    bool laid_out = false;
++   /* A program with more constants than one pass holds is split into passes,
++    * which works on the old layout as long as it does not spill. One that
++    * spills cannot be split: give it to the new layout, which may remove the
++    * spills. */
+    if (layout_v2_enabled() && !fp.allocation_failed &&
+-       fp.info.num_constants <= GRATE_FP_MAX_CONSTANTS) {
++       (fp.info.num_constants <= GRATE_FP_MAX_CONSTANTS || has_spills)) {
+       if (!have_seq)
+          have_seq = grate_fp_layout_signature(&fp, true, &sig_seq, &sig_why);
+       if (have_seq) {
+@@ -2132,6 +2134,47 @@ grate_compile_fs(struct grate_context *context,
+    return true;
+ }
+ 
++static void
++free_compiled_fs(struct grate_fragment_shader_state *so)
++{
++   FREE(so->blob.commands);
++   if (so->info.epochs) {
++      FREE(so->info.epochs->program);
++      FREE(so->info.epochs);
++   }
++}
++
++/**
++ * Compiles the program of so->base.tokens, storing the output the mode asks
++ * for, into so->blob and so->info. Fusing a multiply and an add saves an
++ * operation but can cost register rows and with them steps, so a program
++ * with a MAD is compiled both ways and the one with fewer steps is kept.
++ */
++static bool
++grate_compile_fs(struct grate_context *context,
++                 struct grate_fragment_shader_state *so,
++                 const struct grate_fp_output *output)
++{
++   bool has_mad = false;
++   bool ok = grate_compile_fs_variant(context, so, output, false, &has_mad);
++   if (!has_mad)
++      return ok;
++
++   struct grate_fragment_shader_state split = *so;
++   if (!grate_compile_fs_variant(context, &split, output, true, &has_mad))
++      return ok;
++   if (ok && (so->num_fp_instrs < split.num_fp_instrs ||
++              (so->num_fp_instrs == split.num_fp_instrs &&
++               so->num_alu_instrs <= split.num_alu_instrs))) {
++      free_compiled_fs(&split);
++      return true;
++   }
++   if (ok)
++      free_compiled_fs(so);
++   *so = split;
++   return true;
++}
++
+ /*
+  * Cube maps are fetched as a 2D array of their six faces. The texture unit
+  * takes the layer in the third coordinate, but does not pick the face of a
+diff --git a/src/gallium/drivers/grate/grate_screen.c b/src/gallium/drivers/grate/grate_screen.c
+index 3fbad870216..561c1d9efbf 100644
+--- a/src/gallium/drivers/grate/grate_screen.c
++++ b/src/gallium/drivers/grate/grate_screen.c
+@@ -530,6 +530,9 @@ static const nir_shader_compiler_options grate_fragment_compiler_options = {
+    .no_integers = true,
+    .lower_bitops = true,
+    .lower_sincos = true,
++   /* a multiply and an add are one operation of the ALU: fuse them */
++   .float_mul_add32 = nir_float_muladd_support_has_fmad |
++                      nir_float_muladd_support_fuse,
+ };
+ 
+ static bool
+-- 
+2.98.0
+
