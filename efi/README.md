@@ -42,6 +42,10 @@ so the patches, not this copy, are what to apply.
 | `0034` | C7: let IRQ/FIQ wake a power-gated core (as upstream `tegra30_enter_sleep` does). Hypothesis for the C7 freeze, not verified. | **experimental** |
 | `0035` | C7 diagnostics: per-core SMC entry/return counts and a CPU0 heartbeat on screen and as root-only module parameters. | **experimental**, diagnostic |
 
+## Installing
+
+See [INSTALL.md](INSTALL.md): make a boot stick, then optionally install to the internal eMMC.
+
 ## Example `startup.nsh`
 
 [`examples/startup.nsh`](examples/startup.nsh) is a script for the ARM EFI Shell on the USB stick: it waits for a key (Q gives the shell, any other key boots), saves the EFI memory map and starts the kernel as an EFI application with the EFI devicetree, an optional initramfs and `cpuidle.off=1`. Fill in the root PARTUUID and check that `fs0:` is the stick (`map -r`). Keep `cpuidle.off=1` unless you are testing the experimental CC6/C7 idle. The file uses CRLF line endings, as the EDK2 shell expects.
