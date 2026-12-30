@@ -1,0 +1,56 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] cpufreq: ondemand: ramp up earlier by default
+
+On the Surface RT (Tegra 3) the stock ondemand defaults leave the CPU at
+its idle clock for most of an interactive load. od_init() picks
+MICRO_FREQUENCY_UP_THRESHOLD (95) when tick_nohz is active, so a core must
+be 95% busy over a 20 ms sample before the governor raises the clock, which
+on a four-core device with one busy render thread almost never happens.
+Measured on avio (gpui) with the same navigation, by the driver's flush
+rate: performance governor mean 14.0/s, default ondemand 10.2/s, ondemand
+with the values below 13.7/s; the overlay showed about 20 fps for both the
+performance and the tuned ondemand run. With the new values the clock
+rises to 1.4 GHz under load and falls back to the idle clock afterwards.
+
+Change the defaults to what was measured:
+
+- up_threshold 95 -> 30 (the tick_nohz branch; the other branch is not
+  used on this device)
+- sampling_down_factor 1 -> 4, so a raised clock is held for a few samples
+  instead of dropping on the first quiet one
+- io_is_busy always on, so a thread blocked on IO (SD card) does not count
+  as idle
+
+This kernel is built only for the Surface RT, so the governor defaults are
+changed in place. They remain writable at runtime under
+/sys/devices/system/cpu/cpufreq/ondemand/.
+---
+ drivers/cpufreq/cpufreq_ondemand.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/cpufreq/cpufreq_ondemand.c b/drivers/cpufreq/cpufreq_ondemand.c
+--- a/drivers/cpufreq/cpufreq_ondemand.c
++++ b/drivers/cpufreq/cpufreq_ondemand.c
+@@ -19,9 +19,9 @@
+ 
+ /* On-demand governor macros */
+ #define DEF_FREQUENCY_UP_THRESHOLD		(80)
+-#define DEF_SAMPLING_DOWN_FACTOR		(1)
++#define DEF_SAMPLING_DOWN_FACTOR		(4)
+ #define MAX_SAMPLING_DOWN_FACTOR		(100000)
+-#define MICRO_FREQUENCY_UP_THRESHOLD		(95)
++#define MICRO_FREQUENCY_UP_THRESHOLD		(30)
+ #define MIN_FREQUENCY_UP_THRESHOLD		(1)
+ #define MAX_FREQUENCY_UP_THRESHOLD		(100)
+ 
+@@ -349,7 +349,7 @@
+ 	dbs_data->sampling_down_factor = DEF_SAMPLING_DOWN_FACTOR;
+ 	dbs_data->ignore_nice_load = 0;
+ 	tuners->powersave_bias = default_powersave_bias;
+-	dbs_data->io_is_busy = od_should_io_be_busy();
++	dbs_data->io_is_busy = true;
+ 
+ 	dbs_data->tuners = tuners;
+ 	return 0;
+-- 
+2.50.0
