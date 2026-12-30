@@ -1,0 +1,28 @@
+From: Surface RT bring-up
+Subject: [PATCH] updates-page: use the current refine-require-flags width
+
+The refine-require-flags property is GFlags, but the Updates page retains
+a guint64 local from the old API. Passing it through gs_app_query_new on
+ARMv7 misaligns the varargs and treats the flag mask as a property name.
+Use the declared GsPluginRefineRequireFlags type in both Updates helpers.
+
+--- a/src/gs-updates-page.c
++++ b/src/gs-updates-page.c
+@@ -613,7 +613,7 @@
+ 					GAsyncResult *res,
+ 					gpointer user_data)
+ {
+-	guint64 require_flags;
++	GsPluginRefineRequireFlags require_flags;
+ 	GsPluginLoader *plugin_loader = GS_PLUGIN_LOADER (source_object);
+ 	GsUpdatesPage *self = user_data;
+ 	GsPageHelper *helper;
+@@ -647,7 +647,7 @@
+ static void
+ gs_updates_page_load (GsUpdatesPage *self)
+ {
+-	guint64 require_flags;
++	GsPluginRefineRequireFlags require_flags;
+ 	g_autoptr(GsAppQuery) query = NULL;
+ 	g_autoptr(GsPluginJob) plugin_job = NULL;
+ 

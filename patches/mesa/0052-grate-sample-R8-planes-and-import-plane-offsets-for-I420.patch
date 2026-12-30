@@ -1,0 +1,93 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] grate: sample R8 planes and import plane offsets so YU12 dma-bufs are advertised
+
+Mesa's DRI frontend only offers DRM_FORMAT_YUV420 (YU12) through EGL when every
+plane can be sampled as R8_UNORM (dri2_yuv_dma_buf_supported). Grate had no
+R8_UNORM case in grate_pixel_format(), so YU12 was dropped and wlroots/linux-dmabuf
+advertised nothing for the Tegra VDE decoder's output.
+
+- grate_pixel_format: R8_UNORM -> the L8 surface format. An L8 texel reads
+  (L,L,L,1), so the .r the YUV lowering uses is the plane value.
+- is_format_supported: R8_UNORM is sampler-only (no render target, depth, scanout).
+- resource_from_handle: accept a plane at a non-zero offset (the U and V planes sit
+  inside the decoder's single buffer) and keep it in level_offset[0].
+- emit_textures / the stride-fixup copy: honour that offset.
+
+Tested on a Surface RT: YU12 is advertised and 1280x720 H.264 from the Tegra VDE
+decoder displays through a wlroots compositor.
+---
+-- 
+diff --git a/src/gallium/drivers/grate/grate_resource.c b/src/gallium/drivers/grate/grate_resource.c
+index a875b28c0cb..8124729b7f1 100644
+--- a/src/gallium/drivers/grate/grate_resource.c
++++ b/src/gallium/drivers/grate/grate_resource.c
+@@ -143,6 +143,13 @@ grate_pixel_format(enum pipe_format format)
+       return TGR3D_SURF_FORMAT_A8;
+    case PIPE_FORMAT_L8_UNORM:
+       return TGR3D_SURF_FORMAT_L8;
++   /* Only meant for sampling the planes of an imported planar YUV buffer
++    * (I420/YV12 from the video decoder), whose per-plane format is R8.  An L8
++    * texel reads (L,L,L,1), so the .r the YUV lowering uses is the plane
++    * value.  grate_screen_is_format_supported() keeps R8 out of render
++    * targets. */
++   case PIPE_FORMAT_R8_UNORM:
++      return TGR3D_SURF_FORMAT_L8;
+     case PIPE_FORMAT_S8_UINT:
+       return TGR3D_SURF_FORMAT_S8;
+     case PIPE_FORMAT_L8A8_UNORM:
+@@ -371,8 +378,11 @@ grate_screen_resource_from_handle(struct pipe_screen *pscreen,
+    default:
+       UNREACHABLE("invalid winsys handle type");
+    }
+-   if (!resource->bo || handle->offset != 0)
++   /* One plane of a multi-plane dma-buf (e.g. the U and V planes of I420) lives
++    * at a non-zero offset inside the same buffer. */
++   if (!resource->bo || handle->offset >= resource->bo->size)
+       goto fail;
++   resource->level_offset[0] = handle->offset;
+ 
+    resource->pitch = handle->stride;
+    resource->level_pitch[0] = resource->pitch;
+diff --git a/src/gallium/drivers/grate/grate_screen.c b/src/gallium/drivers/grate/grate_screen.c
+index 9ad1aef0f2b..1d238bd9c85 100644
+--- a/src/gallium/drivers/grate/grate_screen.c
++++ b/src/gallium/drivers/grate/grate_screen.c
+@@ -410,6 +410,12 @@ grate_screen_is_format_supported(struct pipe_screen *pscreen,
+         format == PIPE_FORMAT_R8G8B8X8_UNORM))
+       return false;
+ 
++   /* R8 maps to the L8 surface format for sampling only (see grate_pixel_format). */
++   if (format == PIPE_FORMAT_R8_UNORM &&
++       (usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |
++                 PIPE_BIND_SCANOUT)))
++      return false;
++
+    if (usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) {
+       if (grate_pixel_format(format) < 0)
+          return false;
+diff --git a/src/gallium/drivers/grate/grate_state.c b/src/gallium/drivers/grate/grate_state.c
+index 3e0b3149e68..29792e31c28 100644
+--- a/src/gallium/drivers/grate/grate_state.c
++++ b/src/gallium/drivers/grate/grate_state.c
+@@ -1138,7 +1138,8 @@ grate_prepare_textures(struct grate_context *ctx)
+       }
+       for (unsigned y = 0; y < res->b.height0; y++)
+          memcpy((uint8_t *)dst + y * pitch,
+-                (uint8_t *)src + y * res->pitch, row_bytes);
++                (uint8_t *)src + res->level_offset[0] + y * res->pitch,
++                row_bytes);
+       grate_bo_unmap(res->bo);
+       grate_bo_unmap(res->sampler_bo);
+    }
+@@ -1237,7 +1238,8 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
+       GRATE_PUSHBUF_WORD(ptr,
+                          host1x_opcode_incr(REG_TGR3D_TEX_TEXADDR(i), 1));
+       grate_stream_push_reloc(stream, &ptr,
+-                              res->sampler_bo ? res->sampler_bo : res->bo, 0);
++                              res->sampler_bo ? res->sampler_bo : res->bo,
++                              res->sampler_bo ? 0 : res->level_offset[0]);
+       GRATE_PUSHBUF_WORD(ptr,
+                          host1x_opcode_incr(REG_TGR3D_TEX_TEXDESC_LO(i), 2));
+       GRATE_PUSHBUF_WORD(ptr, lo);
+-- 
+2.x
