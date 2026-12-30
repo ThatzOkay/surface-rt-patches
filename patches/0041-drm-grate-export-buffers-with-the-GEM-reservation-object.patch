@@ -1,0 +1,28 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] drm/grate: export buffers with the GEM reservation object
+
+tegra_gem_prime_export() left exp_info.resv unset, so dma_buf_export()
+gave every exported buffer its own, empty reservation object. The job
+fences of patch 0040 are on gem->resv. Users of the same DRM device got
+the GEM object back and saw them, but anything that waits on the dma-buf
+itself (poll(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE, a compositor watching
+the buffer) returned at once.
+
+Export the buffer with gem->resv.
+
+Checked on a Surface RT: in 400 samples of debugfs dma_buf/bufinfo taken
+while an application rendered, no buffer showed a fence before and every
+sample did after. No GPU timeouts, frame rate unchanged.
+
+---
+--- a/drivers/gpu/drm/grate/gem.c
++++ b/drivers/gpu/drm/grate/gem.c
+@@ -720,6 +720,8 @@
+ 	exp_info.size = gem->size;
+ 	exp_info.flags = flags;
+ 	exp_info.priv = gem;
++	/* the fences of submitted jobs are on gem->resv: importers wait there */
++	exp_info.resv = gem->resv;
+ 
+ 	return drm_gem_dmabuf_export(gem->dev, &exp_info);
+ }
