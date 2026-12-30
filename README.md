@@ -112,6 +112,8 @@ Optional, as done on the test tablet:
 
 Measured once: about 10 s from power-on to the kernel, then 2.3 s of kernel start with a `quiet` command line.
 
+Step-by-step commands, and a script for the boot stick: [`efi/INSTALL.md`](efi/INSTALL.md).
+
 ## Bluetooth/Wi-Fi combo firmware (not included)
 
 Bluetooth needs the SDIO+UART combo firmware `14.62.17.p215` installed as
