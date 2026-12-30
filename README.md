@@ -78,6 +78,38 @@ Sub-series:
 - [`patches/gnome-session/`](patches/gnome-session/): two patches for the Phosh session (select GLES before the GTK probe; guard the X11 helper and empty EGL config results).
 - [`efi/`](efi/README.md): native EFI boot instead of APX, 33 patches and the EFI devicetree. The CPU idle states CC6 and C7 in that series are experimental.
 
+## Booting from the internal eMMC (EFI)
+
+Native EFI boot works from the tablet's own storage, with no USB stick or microSD card inserted (checked on one
+tablet, 2026-12-29). It needs firmware that is already unlocked (jailbroken), like booting from a stick does.
+**It takes space from the Windows partition**: on this tablet that partition was empty. Do not do this to a
+partition you still want to keep, and expect a later Windows reinstall to remove the new one.
+
+| eMMC partition | Contents |
+|---|---|
+| Windows (shrunk from 14.6 to 14.3 GiB) | empty on the test tablet |
+| 256 MiB EFI System partition, FAT32 | a copy of everything on a working EFI stick |
+| 14.6 GiB ext4 | Linux root |
+
+1. Get the tablet booting from an EFI stick first, with the Linux root on the eMMC. Keep that stick.
+2. Save the partition table (`sfdisk -d /dev/mmcblk0`), make 256 MiB free at the end of the Windows partition,
+   create an EFI System partition there and format it FAT32. A Windows partition with data needs its filesystem
+   shrunk first; only an empty one was tried.
+3. Copy the whole stick to the new partition: `EFI/BOOT/BOOTARM.EFI` (the ARM32 UEFI Shell), `startup.nsh`,
+   the kernel and the DTB. The `root=PARTUUID=` in `startup.nsh` must name the eMMC Linux partition.
+4. Power off, remove the stick and the microSD card, power on. If it does not start, boot from the stick again.
+
+The eMMC boot partitions (`mmcblk0boot0`, `mmcblk0boot1`) hold the firmware and are not touched.
+
+Optional, as done on the test tablet:
+
+* Put a second copy of the shell at `EFI/Microsoft/Boot/bootmgfw.efi`, as the original Windows install had the
+  same file in both places. No shorter logo wait was measured from this.
+* The shell's 5 second countdown before `startup.nsh` can be patched to 0. Without the countdown ESC no longer
+  stops the script, so keep a stick with the unpatched shell.
+
+Measured once: about 10 s from power-on to the kernel, then 2.3 s of kernel start with a `quiet` command line.
+
 ## Bluetooth/Wi-Fi combo firmware (not included)
 
 Bluetooth needs the SDIO+UART combo firmware `14.62.17.p215` installed as
