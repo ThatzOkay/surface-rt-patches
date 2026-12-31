@@ -1,0 +1,258 @@
+From: Kayori <thatzokay@proton.me>
+Subject: [PATCH] drm/grate: stop a hung client from resetting the GPU for ever
+
+When a job hangs, the scheduler resets the GPU and cancels the jobs of
+that client which are already in its pending list. The entity has no
+guilty flag, so jobs still queued run later, and each of them can hang
+and reset the GPU again. Cancel the queued jobs of a file after 3 hangs
+without a completed job in between. The entity guilty flag is not used,
+drm_sched_increase_karma() sets it on the first hang and a single hang
+would stop a compositor from rendering.
+
+Closing the file waits 30 seconds for its jobs, then frees the file
+private data even when jobs are left, which later write to it. Hold a
+reference per job and drop the wait.
+
+Checked on the tablet (UEFI boot) with a batched job that hangs: the
+GPU was reset 3 times, then the client was cut off, a new process ran
+and the tablet stayed up. No control run without the patch.
+
+---
+--- a/drivers/gpu/drm/grate/drm.h
++++ b/drivers/gpu/drm/grate/drm.h
+@@ -12,6 +12,7 @@
+ #include <linux/host1x-grate.h>
+ #include <linux/iommu.h>
+ #include <linux/iova.h>
++#include <linux/kref.h>
+ #include <linux/gpio/consumer.h>
+ 
+ #include <drm/drm_atomic.h>
+@@ -80,10 +81,20 @@
+ struct tegra_drm_file {
+ 	struct drm_sched_entity *sched_entities;
+ 	struct idr uapi_v1_contexts;
+-	atomic_t num_active_jobs;
+ 	u64 drm_context;
++
++	/* the open file and each of its jobs hold a reference */
++	struct kref refcount;
++	/* hangs since the last job of this file that completed */
++	atomic_t hangs;
++	/* set once the file hung too often, its queued jobs get cancelled */
++	atomic_t guilty;
+ };
+ 
++#define TEGRA_DRM_MAX_HANGS	3
++
++void tegra_drm_file_put(struct tegra_drm_file *fpriv);
++
+ struct drm_device *tegra_drm_device(void);
+ 
+ int tegra_drm_init(struct tegra_drm *tegra, struct drm_device *drm);
+--- a/drivers/gpu/drm/grate/drm.c
++++ b/drivers/gpu/drm/grate/drm.c
+@@ -7,7 +7,6 @@
+ #include <linux/aperture.h>
+ #include <linux/bitops.h>
+ #include <linux/idr.h>
+-#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ 
+@@ -140,6 +139,7 @@
+ 		goto err_destroy_sched_entities;
+ 
+ 	fpriv->drm_context = err;
++	kref_init(&fpriv->refcount);
+ 
+ 	idr_init(&fpriv->uapi_v1_contexts);
+ 
+@@ -215,13 +215,26 @@
+ 	return 0;
+ }
+ 
++static void tegra_drm_file_release(struct kref *kref)
++{
++	struct tegra_drm_file *fpriv = container_of(kref, struct tegra_drm_file,
++						    refcount);
++
++	kfree(fpriv->sched_entities);
++	kfree(fpriv);
++}
++
++void tegra_drm_file_put(struct tegra_drm_file *fpriv)
++{
++	kref_put(&fpriv->refcount, tegra_drm_file_release);
++}
++
+ static void tegra_drm_postclose(struct drm_device *drm, struct drm_file *file)
+ {
+ 	struct tegra_drm_file *fpriv = file->driver_priv;
+ 	struct tegra_drm *tegra = drm->dev_private;
+ 	struct tegra_drm_channel *drm_channel;
+ 	struct host1x_channel *channel;
+-	int val, err;
+ 
+ 	spin_lock(&tegra->context_lock);
+ 	idr_remove(&tegra->drm_contexts, fpriv->drm_context);
+@@ -232,11 +245,6 @@
+ 		drm_sched_entity_destroy(&fpriv->sched_entities[channel->id]);
+ 	}
+ 
+-	/* job's completion is asynchronous, see tegra_drm_work_free_job() */
+-	err = readx_poll_timeout(atomic_read, &fpriv->num_active_jobs,
+-				 val, val == 0, 100000, 30 * 1000 * 1000);
+-	WARN_ON_ONCE(err);
+-
+ 	spin_lock(&tegra->context_lock);
+ 	idr_for_each(&fpriv->uapi_v1_contexts, tegra_uapi_v1_contexts_cleanup,
+ 		     NULL);
+@@ -244,8 +252,8 @@
+ 
+ 	idr_destroy(&fpriv->uapi_v1_contexts);
+ 
+-	kfree(fpriv->sched_entities);
+-	kfree(fpriv);
++	/* jobs may still be in flight, the last one frees fpriv */
++	tegra_drm_file_put(fpriv);
+ }
+ 
+ #ifdef CONFIG_DEBUG_FS
+--- a/drivers/gpu/drm/grate/uapi/job.h
++++ b/drivers/gpu/drm/grate/uapi/job.h
+@@ -34,7 +34,7 @@
+ 	bool prepared;
+ 	u64 pipes;
+ 
+-	atomic_t *num_active_jobs;
++	struct tegra_drm_file *file;
+ 	struct work_struct free_work;
+ 	char task_name[TASK_COMM_LEN + 32];
+ };
+@@ -46,7 +46,7 @@
+ 		   struct dma_fence *in_fence,
+ 		   struct host1x_syncpt *syncpt,
+ 		   u64 fence_context,
+-		   atomic_t *num_active_jobs,
++		   struct tegra_drm_file *file,
+ 		   void (*free_work_func)(struct work_struct *work))
+ {
+ 	char task_name[TASK_COMM_LEN];
+@@ -57,14 +57,14 @@
+ 	job->tegra		= tegra;
+ 	job->out_syncobj	= out_syncobj;
+ 	job->in_fence		= in_fence;
+-	job->num_active_jobs	= num_active_jobs;
++	job->file		= file;
+ 
+ 	INIT_WORK(&job->free_work, free_work_func);
+ 	host1x_init_job(&job->base, syncpt, fence_context);
+ 	get_task_comm(task_name, current);
+ 	snprintf(job->task_name, ARRAY_SIZE(job->task_name),
+ 		 "process:%s pid:%d", task_name, current->pid);
+-	atomic_inc(num_active_jobs);
++	kref_get(&file->refcount);
+ 	kref_init(&job->refcount);
+ }
+ 
+--- a/drivers/gpu/drm/grate/uapi/job_v1.c
++++ b/drivers/gpu/drm/grate/uapi/job_v1.c
+@@ -237,7 +237,7 @@
+ 						 free_work);
+ 	struct tegra_drm_job_v1 *job_v1 = to_tegra_drm_job_v1(job);
+ 	struct tegra_drm_context_v1 *context = job_v1->context;
+-	atomic_t *num_active_jobs = job->num_active_jobs;
++	struct tegra_drm_file *fpriv = job->file;
+ 
+ 	if (job_v1->scheduled) {
+ 		atomic_inc(&context->completed_jobs);
+@@ -253,7 +253,7 @@
+ 	tegra_drm_put_job_bos(job);
+ 	kfree(job_v1);
+ 
+-	atomic_dec(num_active_jobs);
++	tegra_drm_file_put(fpriv);
+ }
+ 
+ static inline int
+@@ -303,7 +303,7 @@
+ 	submit->fence = submit->context;
+ 
+ 	tegra_drm_init_job(&job->base, tegra, NULL, NULL, syncpt,
+-			   fpriv->drm_context, &fpriv->num_active_jobs,
++			   fpriv->drm_context, fpriv,
+ 			   tegra_drm_free_job_v1);
+ 
+ 	job->host1x_class = context->host1x_class;
+--- a/drivers/gpu/drm/grate/uapi/job_v2.c
++++ b/drivers/gpu/drm/grate/uapi/job_v2.c
+@@ -127,7 +127,7 @@
+ {
+ 	struct tegra_drm_job *job = container_of(work, struct tegra_drm_job,
+ 						 free_work);
+-	atomic_t *num_active_jobs = job->num_active_jobs;
++	struct tegra_drm_file *fpriv = job->file;
+ 
+ 	host1x_syncpt_detach_fences(job->base.syncpt);
+ 	host1x_cleanup_job(job->host, &job->base);
+@@ -136,7 +136,7 @@
+ 	tegra_drm_put_job_bos(job);
+ 	kfree(job);
+ 
+-	atomic_dec(num_active_jobs);
++	tegra_drm_file_put(fpriv);
+ }
+ 
+ static inline int
+@@ -208,7 +208,7 @@
+ 	}
+ 
+ 	tegra_drm_init_job(job, tegra, syncobj, fence, syncpt,
+-			   fpriv->drm_context, &fpriv->num_active_jobs,
++			   fpriv->drm_context, fpriv,
+ 			   tegra_drm_free_job_v2);
+ 
+ 	*ret_user_data = user_data;
+--- a/drivers/gpu/drm/grate/uapi/scheduler.c
++++ b/drivers/gpu/drm/grate/uapi/scheduler.c
+@@ -118,6 +118,15 @@
+ 	if (sched_job->s_fence->finished.error)
+ 		return NULL;
+ 
++	/*
++	 * Not the scheduler's entity guilty flag: drm_sched_increase_karma()
++	 * sets that one on the first hang.
++	 */
++	if (atomic_read(&job->file->guilty)) {
++		dma_fence_set_error(&sched_job->s_fence->finished, -ECANCELED);
++		return NULL;
++	}
++
+ 	fence = host1x_channel_submit(channel, &job->base, job->hw_fence);
+ 
+ 	if (!job->hw_fence)
+@@ -216,6 +225,13 @@
+ 	tegra_drm_debug_dump_hung_job(job);
+ 	tegra_drm_recover_hardware(job);
+ 
++	/*
++	 * Cancel the queued jobs of a file that keeps hanging the hardware,
++	 * each of them would time out and reset it again.
++	 */
++	if (atomic_inc_return(&job->file->hangs) >= TEGRA_DRM_MAX_HANGS)
++		atomic_set(&job->file->guilty, 1);
++
+ 	drm_sched_increase_karma(sched_job);
+ 	drm_sched_resubmit_jobs(sched);
+ 
+@@ -229,6 +245,9 @@
+ {
+ 	struct tegra_drm_job *job = to_tegra_drm_job(sched_job);
+ 
++	if (!sched_job->s_fence->finished.error)
++		atomic_set(&job->file->hangs, 0);
++
+ 	drm_sched_job_cleanup(sched_job);
+ 	tegra_drm_job_put(job);
+ }
