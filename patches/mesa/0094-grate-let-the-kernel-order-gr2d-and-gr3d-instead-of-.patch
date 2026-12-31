@@ -1,0 +1,189 @@
+From 9dc038987d370f0071fb1268e5f4134871951130 Mon Sep 17 00:00:00 2001
+From: Kayori <thatzokay@proton.me>
+Date: Thu, 31 Dec 2026 01:36:22 +0100
+Subject: [PATCH] grate: let the kernel order gr2d and gr3d instead of the CPU
+
+A job that used a buffer of the other engine waited for it on the CPU,
+and each clear waited for its own fill. With the clear on gr2d and the
+draws on gr3d, every frame stalled twice, and a frame that fits one job
+could not overlap the CPU and the GPU at all.
+
+The kernel holds a job back by the fences of its buffers: a writer
+waits for every user, a reader for the writers. Drop both waits. Two
+jobs that only read a buffer are not ordered, so keep a second fence
+per buffer for the other channel; the CPU still waits when a third
+channel appears, and when it maps a buffer. GRATE_CPU_CROSS_WAIT=1
+restores the old behaviour.
+
+Needs a kernel that attaches reservation fences to classic submit
+jobs. On a kernel without that, jobs of the two engines are not
+ordered and pictures can be wrong.
+
+Checked on the tablet, full glmark2 with the same library both ways:
+score 124 to 145, 29 of 31 scenes more than 3% faster, none slower.
+The 35 self-checking GPU tests give the same results both ways, with no
+GPU timeouts.
+---
+ src/gallium/drivers/grate/drm/channel.c    |  8 +++++++-
+ src/gallium/drivers/grate/drm/job.c        | 12 ++++++++++--
+ src/gallium/drivers/grate/grate_bo.c       | 14 ++++++++++++++
+ src/gallium/drivers/grate/grate_bo.h       |  7 +++++++
+ src/gallium/drivers/grate/grate_resource.c |  6 +++---
+ 5 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/grate/drm/channel.c b/src/gallium/drivers/grate/drm/channel.c
+index fd6513af26d..bb534147335 100644
+--- a/src/gallium/drivers/grate/drm/channel.c
++++ b/src/gallium/drivers/grate/drm/channel.c
+@@ -143,6 +143,8 @@ int drm_tegra_channel_drain(struct drm_tegra_channel *channel)
+         struct grate_bo *bo = *item;
+         if (bo->pending_channel == channel)
+             bo->pending_channel = NULL;
++        if (bo->other_channel == channel)
++            bo->other_channel = NULL;
+         grate_bo_unref(bo);
+     }
+     util_dynarray_clear(&channel->pending_bos);
+@@ -186,13 +188,17 @@ int drm_tegra_channel_throttle(struct drm_tegra_channel *channel)
+          * values count the jobs of the channel. */
+         if (i >= channel->frame_bos ||
+             (bo->pending_channel == channel &&
+-             (int32_t)(bo->pending.value - channel->frame.value) > 0)) {
++             (int32_t)(bo->pending.value - channel->frame.value) > 0) ||
++            (bo->other_channel == channel &&
++             (int32_t)(bo->other.value - channel->frame.value) > 0)) {
+             bos[kept++] = bo;
+             continue;
+         }
+ 
+         if (bo->pending_channel == channel)
+             bo->pending_channel = NULL;
++        if (bo->other_channel == channel)
++            bo->other_channel = NULL;
+         grate_bo_unref(bo);
+     }
+ 
+diff --git a/src/gallium/drivers/grate/drm/job.c b/src/gallium/drivers/grate/drm/job.c
+index bc16743188b..c3b085b43a9 100644
+--- a/src/gallium/drivers/grate/drm/job.c
++++ b/src/gallium/drivers/grate/drm/job.c
+@@ -177,11 +177,15 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
+             return err;
+     }
+     /* Same-channel submissions execute in order. Across channels (especially
+-     * gr3d draw -> gr2d clear/copy), finish the previous use first.
++     * gr3d draw -> gr2d clear/copy) the kernel holds the job back by the
++     * fences of its buffers: a writer waits for every user, a reader for the
++     * writers. The CPU only waits when a third channel would leave no room to
++     * remember an earlier one, or with grate_cpu_cross_wait().
+      */
+     for (i = 0; i < job->num_buffers; i++) {
+         struct grate_bo *bo = grate_lookup_bo(drm, job->buffers[i].mapping);
+-        if (bo->pending_channel && bo->pending_channel != channel) {
++        if (bo->pending_channel && bo->pending_channel != channel &&
++            (grate_cpu_cross_wait() || (bo->other_channel && bo->other_channel != channel))) {
+             grate_bo_wait_why = "cross-channel";
+             err = grate_bo_wait(bo);
+             if (err)
+@@ -326,6 +330,10 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
+     for (i = 0; i < job->num_buffers; i++) {
+         struct grate_bo *bo = grate_lookup_bo(drm, job->buffers[i].mapping);
+         if (bo->pending_channel != channel) {
++            /* keep the other channel's use; ours is ordered behind it only
++             * if one of the two writes */
++            bo->other_channel = bo->pending_channel;
++            bo->other = bo->pending;
+             grate_bo_ref(bo);
+             util_dynarray_append_typed(&channel->pending_bos, struct grate_bo *, bo);
+         }
+diff --git a/src/gallium/drivers/grate/grate_bo.c b/src/gallium/drivers/grate/grate_bo.c
+index ca0e7635b40..8622fd51a80 100644
+--- a/src/gallium/drivers/grate/grate_bo.c
++++ b/src/gallium/drivers/grate/grate_bo.c
+@@ -257,6 +257,16 @@ wait_shared(struct grate_bo *bo)
+    return ret ? 0 : -ETIMEDOUT;
+ }
+ 
++bool
++grate_cpu_cross_wait(void)
++{
++   static int enabled = -1;
++
++   if (enabled < 0)
++      enabled = getenv("GRATE_CPU_CROSS_WAIT") != NULL;
++   return enabled;
++}
++
+ int
+ grate_bo_wait(struct grate_bo *bo)
+ {
+@@ -281,6 +291,10 @@ grate_bo_wait(struct grate_bo *bo)
+       blocked = true;
+       ret = drm_tegra_fence_wait(&bo->pending, 1000000000UL, "bo");
+    }
++   if (!ret && bo->other_channel) {
++      blocked = true;
++      ret = drm_tegra_fence_wait(&bo->other, 1000000000UL, "bo");
++   }
+    if (!ret && bo->shared)
+       ret = wait_shared(bo);
+ 
+diff --git a/src/gallium/drivers/grate/grate_bo.h b/src/gallium/drivers/grate/grate_bo.h
+index 3dc63826616..8df6a53a811 100644
+--- a/src/gallium/drivers/grate/grate_bo.h
++++ b/src/gallium/drivers/grate/grate_bo.h
+@@ -43,6 +43,10 @@ struct grate_bo {
+      */
+     struct drm_tegra_channel *pending_channel;
+     struct drm_tegra_fence pending;
++    /* An earlier use on another channel that may still be running: two jobs
++     * that only read do not wait for each other. */
++    struct drm_tegra_channel *other_channel;
++    struct drm_tegra_fence other;
+     /* Serial of the open job that uses this BO and was not submitted yet,
+      * 0 if none: the CPU must submit it before touching the BO. */
+     uint32_t open_batch;
+@@ -66,6 +70,9 @@ struct grate_bo *grate_bo_ref(struct grate_bo *bo);
+ void grate_bo_unref(struct grate_bo *bo);
+ int grate_bo_get_handle(struct grate_bo *bo, uint32_t *handle);
+ int grate_bo_wait(struct grate_bo *bo);
++/* GRATE_CPU_CROSS_WAIT=1: let the CPU order gr2d and gr3d, as before the
++ * buffer fences did */
++bool grate_cpu_cross_wait(void);
+ /* Submit the open job if it uses the BO, without waiting for the GPU. */
+ int grate_bo_submit(struct grate_bo *bo);
+ /* Buffers up to this size keep their CPU mapping after grate_bo_unmap(). */
+diff --git a/src/gallium/drivers/grate/grate_resource.c b/src/gallium/drivers/grate/grate_resource.c
+index ae2ba9cd5ec..35d76f58e67 100644
+--- a/src/gallium/drivers/grate/grate_resource.c
++++ b/src/gallium/drivers/grate/grate_resource.c
+@@ -1013,7 +1013,7 @@ grate_clear(struct pipe_context *pcontext, unsigned int buffers,
+    }
+    
+    grate_stream_end(stream, &ptr);
+-   grate_stream_flush(stream, true);
++   grate_stream_flush(stream, grate_cpu_cross_wait());
+ }
+ 
+ static void
+@@ -1043,7 +1043,7 @@ grate_clear_render_target(struct pipe_context *pipe,
+         util_format_get_blocksize(dst->format), dstx, dsty, width, height);
+ 
+    grate_stream_end(stream, &ptr);
+-   grate_stream_flush(stream, true);
++   grate_stream_flush(stream, grate_cpu_cross_wait());
+ }
+ 
+ static void
+@@ -1073,7 +1073,7 @@ grate_clear_depth_stencil(struct pipe_context *pipe,
+             height);
+ 
+    grate_stream_end(stream, &ptr);
+-   grate_stream_flush(stream, true);
++   grate_stream_flush(stream, grate_cpu_cross_wait());
+ }
+ 
+ static void
+-- 
+2.98.0
+
