@@ -1,0 +1,36 @@
+From a585cb86271551f6fa995f671ac947b00202060a Mon Sep 17 00:00:00 2001
+From: Kayori <thatzokay@proton.me>
+Date: Sat, 2 Jan 2027 00:50:09 +0100
+Subject: [PATCH 97/97] grate: do not retry layouts that only repeat an earlier
+ candidate
+
+A re-interpolating candidate with no re-interpolation to change was
+kept whenever copies had been propagated, so every group of those was
+scheduled again. One group is enough.
+
+Checked on the tablet together with the rest of this series: the 37
+self-checking GPU tests give the same results, and the first start of
+avio-qt with the shader cache off is faster again.
+---
+ src/gallium/drivers/grate/fp/layout2.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/grate/fp/layout2.c b/src/gallium/drivers/grate/fp/layout2.c
+index b2dca5b48e3..a75daedc197 100644
+--- a/src/gallium/drivers/grate/fp/layout2.c
++++ b/src/gallium/drivers/grate/fp/layout2.c
+@@ -2614,8 +2614,9 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
+          if (!sums && !s->num_sums)
+             continue;
+          /* nothing to re-interpolate and no fetch in R2/R3: the same
+-          * program as the +detach candidate */
+-         if (s->reinterp && !l2_reinterp_changes(s))
++          * program as the +detach candidate, unless copies were propagated,
++          * and then one group of those is enough (compile time) */
++         if (s->reinterp && (!s->prop || s->nodup) && !l2_reinterp_changes(s))
+             continue;
+          if (!l2_schedule(s)) {
+             if (verbose)
+-- 
+2.98.0
+
